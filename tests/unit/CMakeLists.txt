@@ -1,5 +1,6 @@
 add_executable(quantxcore_unit_tests
     trading_config_test.cpp
+    market_event_test.cpp
     data_parser_test.cpp
     #redis_streamer_test.cpp
     alpha_strategy_test.cpp

@@ -8,31 +8,13 @@
 #include <string>
 #include <vector>
 
+#include "QuantXCore/data/MarketEvent.hpp"
 #include "QuantXCore/data/OrderBook.hpp"
 
 namespace QuantXCore::data {
 
-/**
- * @brief Represents a single price-quantity delta entry from a Binance depth update event.
- */
-struct DepthLevel {
-    double price{0.0};
-    double quantity{0.0};
-};
-
-/**
- * @brief Represents a raw Binance L2 WebSocket depth update event (@depth / @depth100ms).
- */
-struct DepthEvent {
-    std::string event_type;  ///< "depthUpdate"
-    std::int64_t event_time{0};
-    std::string symbol;
-    std::uint64_t first_update_id{0};  ///< 'U' in Binance payload
-    std::uint64_t final_update_id{0};  ///< 'u' in Binance payload
-    std::uint64_t pu_update_id{0};     ///< 'pu' in Binance payload (previous final update ID)
-    std::vector<DepthLevel> bids;
-    std::vector<DepthLevel> asks;
-};
+// Compatibility name retained for existing depth-sync callers.
+using DepthLevel = PriceLevel;
 
 /**
  * @brief Represents a full L2 OrderBook snapshot fetched from Binance REST API.

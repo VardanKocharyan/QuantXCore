@@ -55,7 +55,7 @@ bool OrderBookSync::process_json_payload(const std::string& json_str) {
 
         DepthEvent event;
         event.event_type = j["e"].get<std::string>();
-        event.event_time = j["E"].get<std::int64_t>();
+        event.event_time_ms = j["E"].get<std::int64_t>();
         event.symbol = j["s"].get<std::string>();
         event.first_update_id = j["U"].get<std::uint64_t>();
         event.final_update_id = j["u"].get<std::uint64_t>();
