@@ -18,7 +18,6 @@ target_include_directories(QuantXCore_data PUBLIC
 target_link_libraries(QuantXCore_data PUBLIC
     nlohmann_json::nlohmann_json
     Boost::headers
-    boost_system
     OpenSSL::SSL
     OpenSSL::Crypto
     redis++_static

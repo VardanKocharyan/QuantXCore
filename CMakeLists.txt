@@ -19,7 +19,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 find_package(CURL REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
-find_package(Boost 1.75 REQUIRED COMPONENTS system)
+find_package(Boost 1.75 REQUIRED)
 find_package(SQLite3 REQUIRED)
 
 

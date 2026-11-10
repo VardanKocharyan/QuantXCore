@@ -14,7 +14,6 @@ target_link_libraries(QuantXCore_execution PUBLIC
     QuantXCore_data
     QuantXCore_alpha
     QuantXCore_risk
-    boost_system
     OpenSSL::SSL
     OpenSSL::Crypto
     nlohmann_json::nlohmann_json
