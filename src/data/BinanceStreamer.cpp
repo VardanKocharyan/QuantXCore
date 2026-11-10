@@ -56,10 +56,10 @@ struct Endpoint {
     std::string port;
 };
 
-Endpoint endpoint_for(BinanceMarket market) {
+Endpoint endpoint_for(config::MarketType market) {
     switch (market) {
-        case BinanceMarket::Spot:        return {"stream.binance.com", "9443"};
-        case BinanceMarket::UsdMFutures: return {"fstream.binance.com", "443"};
+        case config::MarketType::Spot:        return {"stream.binance.com", "9443"};
+        case config::MarketType::UsdMFutures: return {"fstream.binance.com", "443"};
     }
     return {"stream.binance.com", "9443"};
 }

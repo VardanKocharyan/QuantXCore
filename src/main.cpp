@@ -1,6 +1,7 @@
 #include "QuantXCore/alpha/AlphaEngine.hpp"
 #include "QuantXCore/alpha/CompositeAlphaStrategy.hpp"
 #include "QuantXCore/alpha/MeanReversionStrategy.hpp"
+#include "QuantXCore/config/TradingConfig.hpp"
 #include "QuantXCore/data/BinanceStreamer.hpp"
 #include "QuantXCore/execution/BinanceOmsClient.hpp"
 #include "QuantXCore/execution/LiveEngine.hpp"
@@ -51,13 +52,23 @@ int main(int argc, char* argv[]) {
     }
 
     // 0.1 Market Mode Selection (SPOT vs FUTURES)
-    bool is_spot_mode = true;
+    QuantXCore::config::TradingConfig trading_config;
     std::cout << "\033[36m\033[1m[STEP 2] Select Market Mode:\n  1) SPOT Trading (Long-only, Spot Rules)\n  2) FUTURES Trading (Long & Short)\nChoice (1 or 2, Default: 1): \033[0m";
     std::string input_mode;
     std::getline(std::cin, input_mode);
     if (input_mode == "2") {
-        is_spot_mode = false;
+        trading_config.market_type = QuantXCore::config::MarketType::UsdMFutures;
+        trading_config.environment = QuantXCore::config::Environment::FuturesTestnet;
     }
+
+    // This checks only logical MarketType/Environment compatibility. It does
+    // not verify runtime endpoint support; the current OMS remains Spot-only.
+    if (!trading_config.is_valid()) {
+        std::cerr << "[CONFIG] Market type and environment are incompatible." << std::endl;
+        return 1;
+    }
+    const bool is_spot_mode =
+        trading_config.market_type == QuantXCore::config::MarketType::Spot;
 
     std::cout << "\n\033[32m\033[1m[CONFIG CONFIRMED]\033[0m\n";
     std::cout << " Active Capital : $" << allocated_capital << " USDT\n";
@@ -80,8 +91,7 @@ int main(int argc, char* argv[]) {
 
     // 3. Binance Streamer Config
     QuantXCore::data::BinanceStreamerConfig streamer_config;
-    streamer_config.market = is_spot_mode ? QuantXCore::data::BinanceMarket::Spot 
-                                           : QuantXCore::data::BinanceMarket::UsdMFutures;
+    streamer_config.market = trading_config.market_type;
     streamer_config.subscriptions = {
         {"BTCUSDT", QuantXCore::data::BinanceStreamKind::AggTrade},
         {"ETHUSDT", QuantXCore::data::BinanceStreamKind::AggTrade}

@@ -11,14 +11,13 @@
 #include <string>
 #include <vector>
 
+#include "QuantXCore/config/TradingConfig.hpp"
 #include "QuantXCore/data/MarketTick.hpp"
 
 namespace QuantXCore::data {
 
-enum class BinanceMarket {
-    Spot,
-    UsdMFutures
-};
+// Backward-compatible name for existing streamer callers.
+using BinanceMarket = config::MarketType;
 
 enum class BinanceStreamKind {
     AggTrade,
@@ -32,7 +31,7 @@ struct StreamSubscription {
 };
 
 struct BinanceStreamerConfig {
-    BinanceMarket market{BinanceMarket::Spot};
+    config::MarketType market{config::MarketType::Spot};
     std::vector<StreamSubscription> subscriptions;
 
     std::chrono::milliseconds initial_backoff{std::chrono::milliseconds(500)};
