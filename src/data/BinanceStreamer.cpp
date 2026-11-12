@@ -1,4 +1,5 @@
 #include "QuantXCore/data/BinanceStreamer.hpp"
+#include "QuantXCore/data/BinanceEventParser.hpp"
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -19,6 +20,8 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
+#include <iostream>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -152,6 +155,64 @@ std::optional<MarketTick> map_payload(const std::string& stream_name, const json
 
 } // namespace
 
+void detail::process_market_message(
+    std::string_view stream_name,
+    const nlohmann::json& data,
+    std::int64_t received_time_ms,
+    MarketEventQueue& event_queue,
+    MarketTickQueue& tick_queue,
+    const std::function<BinanceStreamer::EventCallback()>& event_callback_snapshot,
+    const std::function<BinanceStreamer::TickCallback()>& tick_callback_snapshot) {
+    std::optional<MarketEvent> event;
+    if (stream_name.ends_with("@aggTrade")) {
+        if (auto parsed = parse_binance_agg_trade(data, received_time_ms)) event = std::move(*parsed);
+    } else if (stream_name.ends_with("@bookTicker")) {
+        if (auto parsed = parse_binance_book_ticker(data, received_time_ms)) event = std::move(*parsed);
+    } else if (stream_name.ends_with("@depth") || stream_name.find("@depth@") != std::string_view::npos) {
+        if (auto parsed = parse_binance_depth_update(data, received_time_ms)) event = std::move(*parsed);
+    }
+
+    if (event) {
+        try {
+            event_queue.push(*event);
+        } catch (const std::exception& error) {
+            std::cerr << "[BinanceStreamer] Typed event queue insertion failed: "
+                      << error.what() << '\n';
+        } catch (...) {
+            std::cerr << "[BinanceStreamer] Typed event queue insertion failed with a non-standard exception.\n";
+        }
+
+        BinanceStreamer::EventCallback callback;
+        try {
+            callback = event_callback_snapshot();
+        } catch (const std::exception& error) {
+            std::cerr << "[BinanceStreamer] Typed event callback snapshot failed: "
+                      << error.what() << '\n';
+        } catch (...) {
+            std::cerr << "[BinanceStreamer] Typed event callback snapshot failed with a non-standard exception.\n";
+        }
+        if (callback) {
+            try {
+                callback(*event);
+            } catch (const std::exception& error) {
+                std::cerr << "[BinanceStreamer] Typed event callback failed: "
+                          << error.what() << '\n';
+            } catch (...) {
+                std::cerr << "[BinanceStreamer] Typed event callback failed with a non-standard exception.\n";
+            }
+        }
+    }
+
+    // Keep the legacy mapper and callback/queue order independent of typed
+    // parser acceptance and typed callback failures.
+    auto tick = map_payload(std::string(stream_name), data);
+    if (!tick) return;
+
+    auto callback = tick_callback_snapshot();
+    if (callback) callback(*tick);
+    tick_queue.push(*tick);
+}
+
 // ---------------------------------------------------------------------
 // MarketTickQueue
 // ---------------------------------------------------------------------
@@ -192,6 +253,39 @@ std::size_t MarketTickQueue::size() const noexcept {
     return buffer_.size();
 }
 
+MarketEventQueue::MarketEventQueue(std::size_t capacity) : capacity_(capacity) {}
+
+void MarketEventQueue::push(MarketEvent event) {
+    if (capacity_ == 0) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (buffer_.size() >= capacity_) buffer_.pop_front();
+        buffer_.push_back(std::move(event));
+    }
+    cv_.notify_one();
+}
+
+bool MarketEventQueue::try_pop(MarketEvent& out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (buffer_.empty()) return false;
+    out = std::move(buffer_.front());
+    buffer_.pop_front();
+    return true;
+}
+
+bool MarketEventQueue::wait_pop(MarketEvent& out, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!cv_.wait_for(lock, timeout, [this] { return !buffer_.empty(); })) return false;
+    out = std::move(buffer_.front());
+    buffer_.pop_front();
+    return true;
+}
+
+std::size_t MarketEventQueue::size() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return buffer_.size();
+}
+
 // ---------------------------------------------------------------------
 // BinanceStreamer::Impl
 //
@@ -210,6 +304,7 @@ struct BinanceStreamer::Impl {
     explicit Impl(BinanceStreamerConfig cfg)
         : config(std::move(cfg)),
           tick_queue(config.queue_capacity),
+          event_queue(config.queue_capacity),
           resolver(ioc),
           backoff_timer(ioc),
           rng(std::random_device{}()) {}
@@ -394,18 +489,17 @@ struct BinanceStreamer::Impl {
             const std::string stream_name = root.at("stream").get<std::string>();
             const json& data = root.at("data");
 
-            auto tick = map_payload(stream_name, data);
-            if (!tick) return;
-
-            TickCallback cb;
-            {
-                std::lock_guard<std::mutex> lock(cb_mutex);
-                cb = callback;
-            }
-            if (cb) {
-                cb(*tick);
-            }
-            tick_queue.push(*tick);
+            detail::process_market_message(
+                stream_name, data, static_cast<std::int64_t>(now_millis()),
+                event_queue, tick_queue,
+                [this] {
+                    std::lock_guard<std::mutex> lock(event_cb_mutex);
+                    return event_callback;
+                },
+                [this] {
+                    std::lock_guard<std::mutex> lock(cb_mutex);
+                    return callback;
+                });
         } catch (const json::exception&) {
             // Malformed / unexpected payload shape: skip and keep streaming.
         }
@@ -415,6 +509,7 @@ struct BinanceStreamer::Impl {
 
     BinanceStreamerConfig config;
     MarketTickQueue tick_queue;
+    MarketEventQueue event_queue;
 
     asio::io_context ioc;
     ssl::context ssl_ctx{ssl::context::tlsv12_client};
@@ -435,6 +530,8 @@ struct BinanceStreamer::Impl {
 
     std::mutex cb_mutex;
     TickCallback callback;
+    std::mutex event_cb_mutex;
+    EventCallback event_callback;
 };
 
 // ---------------------------------------------------------------------
@@ -451,8 +548,17 @@ void BinanceStreamer::set_tick_callback(TickCallback callback) {
     impl_->callback = std::move(callback);
 }
 
+void BinanceStreamer::set_event_callback(EventCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->event_cb_mutex);
+    impl_->event_callback = std::move(callback);
+}
+
 MarketTickQueue& BinanceStreamer::queue() noexcept {
     return impl_->tick_queue;
+}
+
+MarketEventQueue& BinanceStreamer::event_queue() noexcept {
+    return impl_->event_queue;
 }
 
 void BinanceStreamer::start() { impl_->start(); }

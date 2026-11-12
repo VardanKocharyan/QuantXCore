@@ -4,14 +4,19 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include <nlohmann/json_fwd.hpp>
+
 #include "QuantXCore/config/TradingConfig.hpp"
+#include "QuantXCore/data/MarketEvent.hpp"
 #include "QuantXCore/data/MarketTick.hpp"
 
 namespace QuantXCore::data {
@@ -68,6 +73,28 @@ private:
 };
 
 /**
+ * @brief Bounded, thread-safe queue for typed market events.
+ * Overflow drops the oldest event. A zero-capacity queue safely discards
+ * every pushed event.
+ */
+class MarketEventQueue {
+public:
+    explicit MarketEventQueue(std::size_t capacity);
+
+    void push(MarketEvent event);
+    bool try_pop(MarketEvent& out);
+    bool wait_pop(MarketEvent& out, std::chrono::milliseconds timeout);
+
+    [[nodiscard]] std::size_t size() const noexcept;
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<MarketEvent> buffer_;
+    std::size_t capacity_;
+};
+
+/**
  * @brief Asynchronous, auto-reconnecting Binance WebSocket market data
  *        streamer. Converts aggTrade / bookTicker / depth payloads into
  *        QuantXCore::data::MarketTick objects.
@@ -81,6 +108,7 @@ private:
 class BinanceStreamer {
 public:
     using TickCallback = std::function<void(const MarketTick&)>;
+    using EventCallback = std::function<void(const MarketEvent&)>;
 
     explicit BinanceStreamer(BinanceStreamerConfig config);
     ~BinanceStreamer();
@@ -90,13 +118,25 @@ public:
     BinanceStreamer(BinanceStreamer&&) = delete;
     BinanceStreamer& operator=(BinanceStreamer&&) = delete;
 
-    /// Invoked on the I/O thread for every parsed tick. Keep this fast and
-    /// non-blocking (e.g. push to your own SPSC ring / lock-free queue) --
-    /// it runs inline in the read loop.
+    /// Invoked on the I/O thread for every parsed tick. Keep fast and
+    /// non-blocking; callbacks must not call stop() on their own streamer.
     void set_tick_callback(TickCallback callback);
+
+    /// Registers the typed event callback. For each parsed event, it executes
+    /// synchronously on the streamer's I/O thread, before the legacy
+    /// MarketTick callback and queue delivery. Keep it fast and non-blocking:
+    /// a slow callback delays stream processing. It is invoked after the
+    /// callback-registration mutex is released. Replacing or clearing this
+    /// callback does not cancel a copy already taken for invocation. Do not
+    /// call stop() on this streamer from its callback; that can self-join the
+    /// I/O thread.
+    void set_event_callback(EventCallback callback);
 
     /// Pull-based alternative (or complement) to the callback.
     MarketTickQueue& queue() noexcept;
+
+    /// Pull-based typed event delivery.
+    MarketEventQueue& event_queue() noexcept;
 
     void start();
     void stop();
@@ -108,5 +148,21 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+namespace detail {
+
+// Internal message-delivery seam shared by the production WebSocket handler
+// and deterministic unit tests. Callback suppliers must return a snapshot;
+// production suppliers copy under their respective callback mutexes.
+void process_market_message(
+    std::string_view stream_name,
+    const nlohmann::json& data,
+    std::int64_t received_time_ms,
+    MarketEventQueue& event_queue,
+    MarketTickQueue& tick_queue,
+    const std::function<BinanceStreamer::EventCallback()>& event_callback_snapshot,
+    const std::function<BinanceStreamer::TickCallback()>& tick_callback_snapshot);
+
+} // namespace detail
 
 } // namespace QuantXCore::data
