@@ -1,3 +1,9 @@
+option(
+    QUANTXCORE_ENABLE_LIVE_BINANCE_TESTS
+    "Build and register live Binance REST integration tests"
+    OFF
+)
+
 add_executable(quantxcore_unit_tests
     trading_config_test.cpp
     market_event_test.cpp
@@ -9,7 +15,6 @@ add_executable(quantxcore_unit_tests
     rsi_strategy_test.cpp
     binance_streamer_test.cpp
     orderbook_test.cpp
-    binance_rest_test.cpp
     binance_oms_test.cpp
     performance_analytics_test.cpp
     live_engine_test.cpp
@@ -31,6 +36,21 @@ target_link_libraries(quantxcore_unit_tests PRIVATE
 
 include(GoogleTest)
 gtest_discover_tests(quantxcore_unit_tests)
+
+if(QUANTXCORE_ENABLE_LIVE_BINANCE_TESTS)
+    add_executable(binance_rest_integration_test
+        binance_rest_test.cpp
+    )
+    target_include_directories(binance_rest_integration_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+    )
+    target_link_libraries(binance_rest_integration_test PRIVATE
+        QuantXCore_data
+        gtest
+        gtest_main
+    )
+    gtest_discover_tests(binance_rest_integration_test)
+endif()
 
 # Backtest Engine unit test target
 add_executable(backtest_engine_test backtest_engine_test.cpp)

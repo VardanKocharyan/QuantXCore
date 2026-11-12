@@ -6,8 +6,8 @@ TEST(BinanceRestClientTest, FetchLiveSnapshotBTCUSDT) {
     auto snapshot = client.fetch_order_book_snapshot("BTCUSDT", 100);
 
     EXPECT_GT(snapshot.last_update_id, 0);
-    EXPECT_FALSE(snapshot.bids.empty());
-    EXPECT_FALSE(snapshot.asks.empty());
+    ASSERT_FALSE(snapshot.bids.empty());
+    ASSERT_FALSE(snapshot.asks.empty());
 
     // Verify Bids are descending and Asks are ascending
     EXPECT_GT(snapshot.bids.front().first, 0.0);
