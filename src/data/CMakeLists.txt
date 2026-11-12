@@ -1,5 +1,6 @@
 add_library(QuantXCore_data
     BinanceStreamer.cpp
+    BinanceEventParser.cpp
     CsvTickParser.cpp
     BinanceRestClient.cpp
     data.cpp
