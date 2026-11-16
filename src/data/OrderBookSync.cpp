@@ -127,11 +127,10 @@ SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
         const auto& event = buffer_[i];
         if (market_ == config::MarketType::Spot) {
             if (event.final_update_id <= snapshot.last_update_id) continue;
-            if (snapshot.last_update_id == std::numeric_limits<std::uint64_t>::max()) {
-                return SyncResult::SnapshotNotBridged;
-            }
-            const auto expected = snapshot.last_update_id + 1;
-            if (event.first_update_id > expected || event.final_update_id < expected) {
+            // Spot bootstrap requires the first non-stale event to overlap
+            // the snapshot update ID itself: U <= L < u. This is distinct
+            // from live continuity, where a gap is U > last_applied_id + 1.
+            if (event.first_update_id > snapshot.last_update_id) {
                 return SyncResult::SnapshotNotBridged;
             }
         } else {
