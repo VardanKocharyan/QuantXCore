@@ -32,6 +32,12 @@ struct PriceLevel {
     }
 };
 
+/** A neutral set of absolute bid and ask level updates. */
+struct OrderBookDelta {
+    std::vector<PriceLevel> bids;
+    std::vector<PriceLevel> asks;
+};
+
 /**
  * @brief High-performance, thread-safe, in-memory limit order book.
  *
@@ -56,6 +62,21 @@ public:
      * from the relevant side. Otherwise the level is inserted/overwritten.
      */
     void update_level(Side side, double price, double quantity);
+
+    /** Apply both sides atomically; empty sides are unchanged. */
+    void apply_delta(const OrderBookDelta& delta);
+
+    /**
+     * Atomically replace the book with a snapshot and validated replay.
+     * Candidate maps are prepared before publication; both sides are then
+     * published under the exclusive lock. The caller must ensure no other
+     * writer modifies the book during this operation. Concurrent writers are
+     * neither detected nor reconciled.
+     */
+    void replace_and_replay(
+        const std::vector<PriceLevel>& snapshot_bids,
+        const std::vector<PriceLevel>& snapshot_asks,
+        const std::vector<OrderBookDelta>& replay_deltas);
 
     /**
      * @brief Remove all bid and ask levels, resetting the book to empty.
@@ -106,6 +127,9 @@ private:
     [[nodiscard]] std::optional<PriceLevel> best_ask_locked() const;
 
     mutable std::shared_mutex mutex_;
+    // Incremented by every map mutation; protects optimistic batch preparation
+    // from overwriting a concurrent update_level(), clear(), or batch writer.
+    std::uint64_t version_{0};
 
     // Descending: begin() is the highest (best) bid.
     std::map<double, double, std::greater<double>> bids_;

@@ -2,12 +2,11 @@
 
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <vector>
 
+#include "QuantXCore/config/TradingConfig.hpp"
 #include "QuantXCore/data/MarketEvent.hpp"
 #include "QuantXCore/data/OrderBook.hpp"
 
@@ -28,7 +27,17 @@ struct DepthSnapshot {
 enum class SyncState {
     Buffering,
     InSync,
-    OutOfSync
+    RecoveryRequired
+};
+
+enum class SyncResult {
+    Buffered,
+    Applied,
+    IgnoredStale,
+    IgnoredWrongSymbol,
+    SnapshotNotBridged,
+    RecoveryRequired,
+    InvalidSnapshot
 };
 
 /**
@@ -37,29 +46,28 @@ enum class SyncState {
  * Binance Order Book Sync Protocol:
  * 1. Buffer incoming WebSocket depth update events.
  * 2. Apply a full REST snapshot (containing last_update_id).
- * 3. Drop buffered events where event.final_update_id <= snapshot.last_update_id.
- * 4. Apply the first event where U <= last_update_id + 1 and u >= last_update_id + 1.
- * 5. In Live mode, strictly verify sequence continuity: event.U == previous_event.u + 1.
- *    If a gap is detected, state drops to OutOfSync and forces a re-buffering cycle.
+ * Spot and USDⓈ-M Futures use separate snapshot bridge and continuity rules.
+ * While this instance is responsible for synchronization, it must be the
+ * target book's only writer; concurrent readers are allowed. Callers must not
+ * invoke update_level(), clear(), or apply_delta() independently during this
+ * lifetime, including snapshot application and recovery.
  */
 class OrderBookSync {
 public:
-    using SnapshotFetcher = std::function<std::optional<DepthSnapshot>(const std::string& symbol)>;
-
-    explicit OrderBookSync(std::string symbol, OrderBook& target_book);
+    OrderBookSync(std::string symbol, config::MarketType market, OrderBook& target_book);
     ~OrderBookSync() = default;
 
     OrderBookSync(const OrderBookSync&) = delete;
     OrderBookSync& operator=(const OrderBookSync&) = delete;
 
     /// Ingests a JSON payload or parsed event originating from Binance WebSocket streamer.
-    void process_depth_event(const DepthEvent& event);
+    SyncResult process_depth_event(const DepthEvent& event);
 
     /// Ingests raw JSON payload string directly from WebSocket streamer.
     bool process_json_payload(const std::string& json_str);
 
     /// Applies a newly fetched REST snapshot to the internal state and syncs the book.
-    bool apply_snapshot(const DepthSnapshot& snapshot);
+    SyncResult apply_snapshot(const DepthSnapshot& snapshot);
 
     /// Triggers a reset of sync state, clearing the target book and buffer.
     void reset();
@@ -69,9 +77,12 @@ public:
     [[nodiscard]] std::uint64_t last_applied_update_id() const noexcept;
 
 private:
-    void apply_event_to_book(const DepthEvent& event);
+    [[nodiscard]] bool valid_levels(const std::vector<PriceLevel>& bids,
+                                    const std::vector<PriceLevel>& asks) const noexcept;
+    [[nodiscard]] SyncResult require_recovery();
 
     std::string symbol_;
+    config::MarketType market_;
     OrderBook& book_;
 
     mutable std::mutex sync_mutex_;

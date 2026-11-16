@@ -3,10 +3,13 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <limits>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
 using QuantXCore::data::OrderBook;
+using QuantXCore::data::OrderBookDelta;
 using QuantXCore::data::PriceLevel;
 using QuantXCore::data::Side;
 
@@ -334,6 +337,94 @@ TEST(OrderBookTest, DepthGreaterThanAvailableLevelsReturnsAllLevels) {
 
     auto bids = book.get_bids(100);
     EXPECT_EQ(bids.size(), 2u);
+}
+
+TEST(OrderBookTest, ApplyDeltaAtomicallyHandlesBothSidesAndPreservesEmptySide) {
+    OrderBook book;
+    book.update_level(Side::Buy, 100.0, 1.0);
+    book.update_level(Side::Sell, 101.0, 2.0);
+
+    book.apply_delta(OrderBookDelta{{{102.0, 3.0}}, {}});
+    ASSERT_EQ(book.get_best_bid()->price, 102.0);
+    ASSERT_EQ(book.get_best_ask()->price, 101.0);
+    EXPECT_EQ(book.get_bids().size(), 2u);
+
+    book.apply_delta(OrderBookDelta{{{102.0, 0.0}}, {{101.0, 4.0}}});
+    EXPECT_EQ(book.get_best_bid()->price, 100.0);
+    EXPECT_EQ(book.get_best_ask()->quantity, 4.0);
+}
+
+TEST(OrderBookTest, BatchDeltaPreservesLegacyNegativeQuantityRemoval) {
+    OrderBook book;
+    book.update_level(Side::Buy, 100.0, 1.0);
+    book.apply_delta(OrderBookDelta{{{100.0, -0.5}}, {}});
+    EXPECT_FALSE(book.get_best_bid().has_value());
+}
+
+TEST(OrderBookTest, ApplyDeltaInvalidInputLeavesBothSidesUnchanged) {
+    OrderBook book;
+    book.update_level(Side::Buy, 100.0, 1.0);
+    book.update_level(Side::Sell, 101.0, 2.0);
+
+    EXPECT_THROW(book.apply_delta(OrderBookDelta{{{99.0, 3.0}}, {{0.0, 1.0}}}),
+                 std::invalid_argument);
+    EXPECT_EQ(book.get_bids(2), (std::vector<PriceLevel>{{100.0, 1.0}}));
+    EXPECT_EQ(book.get_asks(2), (std::vector<PriceLevel>{{101.0, 2.0}}));
+}
+
+TEST(OrderBookTest, ReplaceAndReplayPublishesSnapshotAndAllDeltas) {
+    OrderBook book;
+    book.update_level(Side::Buy, 1.0, 1.0);
+
+    book.replace_and_replay(
+        {{100.0, 1.0}, {99.0, 2.0}}, {{102.0, 3.0}, {103.0, 4.0}},
+        {OrderBookDelta{{{101.0, 5.0}}, {}},
+         OrderBookDelta{{{99.0, 0.0}}, {{102.0, 0.0}}}});
+
+    EXPECT_EQ(book.get_bids(5), (std::vector<PriceLevel>{{101.0, 5.0}, {100.0, 1.0}}));
+    EXPECT_EQ(book.get_asks(5), (std::vector<PriceLevel>{{103.0, 4.0}}));
+}
+
+TEST(OrderBookTest, ReplaceAndReplayInvalidInputLeavesOldBookUnchanged) {
+    OrderBook book;
+    book.update_level(Side::Buy, 100.0, 1.0);
+    book.update_level(Side::Sell, 101.0, 2.0);
+
+    EXPECT_THROW(book.replace_and_replay(
+                     {{90.0, 1.0}}, {{91.0, 1.0}},
+                     {OrderBookDelta{{}, {{std::numeric_limits<double>::quiet_NaN(), 2.0}}}}),
+                 std::invalid_argument);
+    EXPECT_EQ(book.get_bids(2), (std::vector<PriceLevel>{{100.0, 1.0}}));
+    EXPECT_EQ(book.get_asks(2), (std::vector<PriceLevel>{{101.0, 2.0}}));
+}
+
+TEST(OrderBookTest, ReplaceAndReplayReadersSeeOnlyCompleteBooks) {
+    OrderBook book;
+    book.replace_and_replay({{100.0, 1.0}}, {{101.0, 1.0}}, {});
+    std::atomic<bool> stop{false};
+    std::atomic<bool> inconsistent{false};
+
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            const auto mid = book.get_mid_price();
+            if (mid && *mid != 100.5 && *mid != 200.5) {
+                inconsistent.store(true, std::memory_order_relaxed);
+            }
+        }
+    });
+
+    for (int i = 0; i < 1000; ++i) {
+        if (i % 2 == 0) {
+            book.replace_and_replay({{200.0, 1.0}}, {{201.0, 1.0}},
+                                    {OrderBookDelta{{{200.0, 2.0}}, {}}});
+        } else {
+            book.replace_and_replay({{100.0, 1.0}}, {{101.0, 1.0}}, {});
+        }
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+
+    EXPECT_FALSE(inconsistent.load(std::memory_order_relaxed));
 }
 
 // ---------------------------------------------------------------------
