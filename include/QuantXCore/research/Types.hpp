@@ -34,7 +34,7 @@ enum class ResearchErrorCode {
 struct ResearchError {
     ResearchErrorCode code{ResearchErrorCode::InvalidInput};
     std::string message;
-    std::optional<std::size_t> index{};  // Zero-based source row or grid point.
+    std::optional<std::size_t> index{};  // Zero-based source row, grid point, or sample.
 };
 
 template <class T>

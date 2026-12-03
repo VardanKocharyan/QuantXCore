@@ -76,3 +76,8 @@ gtest_discover_tests(backtest_engine_test)
 add_executable(research_foundation_test research_foundation_test.cpp)
 target_link_libraries(research_foundation_test PRIVATE QuantXCore::research gtest gtest_main)
 gtest_discover_tests(research_foundation_test)
+
+add_executable(research_returns_test research_returns_test.cpp)
+target_link_libraries(research_returns_test PRIVATE QuantXCore::research gtest gtest_main)
+target_compile_options(research_returns_test PRIVATE -Wpedantic)
+gtest_discover_tests(research_returns_test)

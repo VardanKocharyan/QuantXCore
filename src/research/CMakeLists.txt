@@ -1,6 +1,7 @@
 add_library(QuantXCore_research
     Observations.cpp
     Sampling.cpp
+    Returns.cpp
 )
 
 add_library(QuantXCore::research ALIAS QuantXCore_research)

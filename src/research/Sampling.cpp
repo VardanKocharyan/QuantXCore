@@ -5,6 +5,8 @@
 #include <tuple>
 #include <vector>
 
+#include "TimeDifference.hpp"
+
 namespace QuantXCore::research {
 
 Result<PriceSeries> sample_asof(const ObservationSeries& series, std::span<const Timestamp> grid,
@@ -49,9 +51,7 @@ Result<PriceSeries> sample_asof(const ObservationSeries& series, std::span<const
             return ResearchError{Code::MissingData, "No observation is available at the sample time", index};
         }
 
-        // The nonnegative distance can span the entire int64_t timestamp range.
-        const auto age = static_cast<std::uint64_t>(sample_time.time_since_epoch().count()) -
-                         static_cast<std::uint64_t>(latest->measurement_time.time_since_epoch().count());
+        const auto age = detail::elapsed_microseconds(latest->measurement_time, sample_time);
         if (age > static_cast<std::uint64_t>(max_age.count())) {
             return ResearchError{Code::StaleData, "Latest available measurement exceeds max age", index};
         }
