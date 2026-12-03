@@ -81,3 +81,8 @@ add_executable(research_returns_test research_returns_test.cpp)
 target_link_libraries(research_returns_test PRIVATE QuantXCore::research gtest gtest_main)
 target_compile_options(research_returns_test PRIVATE -Wpedantic)
 gtest_discover_tests(research_returns_test)
+
+add_executable(research_gbm_test research_gbm_test.cpp)
+target_link_libraries(research_gbm_test PRIVATE QuantXCore::research gtest gtest_main)
+target_compile_options(research_gbm_test PRIVATE -Wpedantic)
+gtest_discover_tests(research_gbm_test)
