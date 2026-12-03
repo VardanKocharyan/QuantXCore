@@ -5,6 +5,7 @@ add_subdirectory(risk)
 add_subdirectory(execution)
 add_subdirectory(portfolio)
 add_subdirectory(analytics)
+add_subdirectory(research)
 
 # Main executable
 add_executable(quantxcore 

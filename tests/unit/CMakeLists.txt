@@ -72,3 +72,7 @@ target_sources(quantxcore_unit_tests PRIVATE
 )
 
 gtest_discover_tests(backtest_engine_test)
+
+add_executable(research_foundation_test research_foundation_test.cpp)
+target_link_libraries(research_foundation_test PRIVATE QuantXCore::research gtest gtest_main)
+gtest_discover_tests(research_foundation_test)
