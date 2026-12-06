@@ -7,12 +7,14 @@
 #include "QuantXCore/execution/LiveEngine.hpp"
 #include "QuantXCore/persistence/DatabaseManager.hpp"
 #include "QuantXCore/risk/RiskEngine.hpp"
+#include "QuantXCore/utils/ConfigLoader.hpp"
 
 #include <atomic>
 #include <csignal>
-#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -26,8 +28,14 @@ void signal_handler(int signal) {
 }
 
 int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
+    std::optional<std::filesystem::path> executable_dir;
+    if (argc > 0 && argv != nullptr && argv[0] != nullptr && argv[0][0] != '\0') {
+        std::error_code ec;
+        const auto exe_path = std::filesystem::weakly_canonical(std::filesystem::path(argv[0]), ec);
+        if (!ec && exe_path.has_parent_path()) {
+            executable_dir = exe_path.parent_path();
+        }
+    }
 
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
@@ -56,13 +64,13 @@ int main(int argc, char* argv[]) {
     std::cout << "\033[36m\033[1m[STEP 2] Select Market Mode:\n  1) SPOT Trading (Long-only, Spot Rules)\n  2) FUTURES Trading (Long & Short)\nChoice (1 or 2, Default: 1): \033[0m";
     std::string input_mode;
     std::getline(std::cin, input_mode);
-    if (input_mode == "2") {
+    if (QuantXCore::utils::ConfigLoader::trim(input_mode) == "2") {
         trading_config.market_type = QuantXCore::config::MarketType::UsdMFutures;
         trading_config.environment = QuantXCore::config::Environment::FuturesTestnet;
     }
 
-    // This checks only logical MarketType/Environment compatibility. It does
-    // not verify runtime endpoint support; the current OMS remains Spot-only.
+    // This checks only logical MarketType/Environment compatibility. Runtime
+    // execution-mode and Spot-only OMS safety are enforced by evaluate_oms_startup().
     if (!trading_config.is_valid()) {
         std::cerr << "[CONFIG] Market type and environment are incompatible." << std::endl;
         return 1;
@@ -74,12 +82,33 @@ int main(int argc, char* argv[]) {
     std::cout << " Active Capital : $" << allocated_capital << " USDT\n";
     std::cout << " Market Mode    : " << (is_spot_mode ? "SPOT (Spot Rules Enabled)" : "FUTURES") << "\n\n";
 
-    // 1. API Keys
-    const char* env_api_key = std::getenv("BINANCE_TESTNET_API_KEY");
-    const char* env_secret_key = std::getenv("BINANCE_TESTNET_API_SECRET");
+    // 1. LiveEngine Mode & Safe OMS Startup Validation
+    const auto mode = QuantXCore::execution::LiveEngineMode::PAPER_TRADING;
+    const double risk_fraction_per_trade = 0.02;
 
-    std::string api_key = env_api_key ? env_api_key : "YOUR_API_KEY";
-    std::string secret_key = env_secret_key ? env_secret_key : "YOUR_SECRET_KEY";
+    std::optional<QuantXCore::utils::BinanceCredentials> credentials;
+    std::string credential_error;
+    if (mode == QuantXCore::execution::LiveEngineMode::LIVE_TRADING &&
+        trading_config.market_type == QuantXCore::config::MarketType::Spot &&
+        trading_config.environment == QuantXCore::config::Environment::SpotTestnet) {
+        std::string env_error;
+        QuantXCore::utils::ConfigLoader::load_default_env_file(
+            false, std::nullopt, executable_dir, &env_error);
+        if (!env_error.empty()) {
+            std::cerr << "[CONFIG] " << env_error << std::endl;
+            return 1;
+        }
+        credentials =
+            QuantXCore::utils::ConfigLoader::load_binance_testnet_credentials(&credential_error);
+    }
+
+    const auto oms_decision = QuantXCore::execution::evaluate_oms_startup(
+        mode, trading_config, credentials, credential_error);
+    if (!oms_decision.allowed) {
+        std::cerr << "[CONFIG] " << oms_decision.message << std::endl;
+        return 1;
+    }
+    std::cout << "[CONFIG] " << oms_decision.message << std::endl;
 
     // 2. Database Manager
     std::string db_path = "quantxcore_trading.db";
@@ -124,13 +153,12 @@ int main(int argc, char* argv[]) {
     initial_state.balance = allocated_capital; 
     QuantXCore::risk::RiskEngine risk_engine(limits, initial_state);
 
-    // 6. OMS Client
-    std::string host = "testnet.binance.vision";
-    auto oms = std::make_shared<QuantXCore::execution::BinanceOmsClient>(api_key, secret_key, host, "443");
-
-    // 7. LiveEngine Mode
-    auto mode = QuantXCore::execution::LiveEngineMode::PAPER_TRADING;
-    double risk_fraction_per_trade = 0.02;
+    // 6. OMS Client (never initialized in PAPER_TRADING mode)
+    std::shared_ptr<QuantXCore::execution::BinanceOmsClient> oms;
+    if (oms_decision.requires_oms) {
+        oms = std::make_shared<QuantXCore::execution::BinanceOmsClient>(
+            credentials->api_key, credentials->api_secret, oms_decision.host, oms_decision.port);
+    }
 
     QuantXCore::execution::LiveEngine engine(
         streamer, alpha_engine, risk_engine, oms, mode, risk_fraction_per_trade
