@@ -65,29 +65,68 @@ QuantXCore/
 ### Prerequisites
 
 - A C++20-compatible compiler
-- CMake 3.20 or newer
-- The required development libraries listed in the root `CMakeLists.txt`
+- CMake 3.20 or newer (CMake 3.26 or newer for `ctest --no-tests=error`)
 - Git
+- System development libraries (Ubuntu/Debian): `build-essential`, `cmake`, `git`, `libboost-dev`, `libcurl4-openssl-dev`, `libgtest-dev`, `libsqlite3-dev`, `libssl-dev`
+- Python test prerequisites: `python3` and `python3-requests` (optional when building with `-DQUANTXCORE_BUILD_TESTS=OFF` or when no Python 3 interpreter is installed; however, whenever `QUANTXCORE_BUILD_TESTS=ON` and CMake detects `python3`, `check_balance_unit_tests` is automatically registered with CTest and requires the `requests` module in that interpreter—e.g., `python3-requests` when bound to `/usr/bin/python3`)
 
-Some dependencies are fetched by CMake during configuration, so network access may be required.
+Some dependencies (`nlohmann/json`, `hiredis`, `redis-plus-plus`) are fetched by CMake during configuration, so network access may be required.
 
-### Configure and compile
+### Configure and compile (Release)
 
 ```bash
 git clone https://github.com/VardanKocharyan/QuantXCore.git
 cd QuantXCore
 
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j2
+cmake -S . -B cmake-build-release \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DPython3_EXECUTABLE=/usr/bin/python3 \
+  -DQUANTXCORE_BUILD_TESTS=ON \
+  -DQUANTXCORE_ENABLE_LIVE_BINANCE_TESTS=OFF
+cmake --build cmake-build-release --parallel "$(nproc)"
 ```
+
+> `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` is required on CMake 4.x because fetched `hiredis` (`v1.2.0`) and `redis-plus-plus` (`1.3.14`) declare `cmake_minimum_required` below 3.5.
+>
+> `-DPython3_EXECUTABLE=/usr/bin/python3` explicitly binds CMake's Python discovery to the system interpreter where `python3-requests` is installed (adjust this path if you use a different Python environment that provides `requests`).
 
 ### Run tests
 
+Run CTest **serially** (do not use `ctest -j`, as `DatabaseManagerTest` uses a shared relative SQLite file path):
+
 ```bash
-ctest --test-dir build --output-on-failure
+ctest --test-dir cmake-build-release --output-on-failure --no-tests=error
 ```
 
-Some tests may require external services or runtime configuration. Check the relevant test setup before interpreting skipped or unavailable integration tests.
+> `--no-tests=error` requires CMake 3.26 or newer. On CMake 3.20–3.25, omit `--no-tests=error`.
+
+Live Binance integration tests are disabled/skipped by default (`QUANTXCORE_ENABLE_LIVE_BINANCE_TESTS=OFF` and `QUANTXCORE_RUN_LIVE_NET_TESTS` unset) and require no API credentials.
+
+#### ASan / UBSan build and test
+
+```bash
+cmake -S . -B cmake-build-asan \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DPython3_EXECUTABLE=/usr/bin/python3 \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+  -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+  -DQUANTXCORE_BUILD_TESTS=ON \
+  -DQUANTXCORE_ENABLE_LIVE_BINANCE_TESTS=OFF
+cmake --build cmake-build-asan --parallel "$(nproc)"
+
+ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" \
+UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+ctest --test-dir cmake-build-asan --output-on-failure --no-tests=error
+```
+
+#### Auxiliary Python tests
+
+```bash
+/usr/bin/python3 -B -m unittest discover -s tests/unit -p test_check_balance.py -v
+```
 
 ## Configuration and Credentials
 
