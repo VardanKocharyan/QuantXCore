@@ -71,9 +71,18 @@ LiveEngine::LiveEngine(data::BinanceStreamer& streamer,
     : streamer_(streamer),
       alpha_engine_(alpha_engine),
       risk_engine_(risk_engine),
-      oms_(oms),
+      oms_(std::move(oms)),
       mode_(mode),
-      risk_fraction_per_signal_(risk_fraction_per_signal) {}
+      risk_fraction_per_signal_(risk_fraction_per_signal) {
+    if (mode_ == LiveEngineMode::LIVE_TRADING && !oms_) {
+        throw std::invalid_argument(
+            "LiveEngine LIVE_TRADING mode requires a non-null OMS client.");
+    }
+    if (mode_ == LiveEngineMode::PAPER_TRADING && oms_) {
+        throw std::invalid_argument(
+            "LiveEngine PAPER_TRADING mode must not attach a live OMS client.");
+    }
+}
 
 LiveEngine::~LiveEngine() {
     stop();

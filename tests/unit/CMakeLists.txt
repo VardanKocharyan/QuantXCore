@@ -5,6 +5,7 @@ option(
 )
 
 add_executable(quantxcore_unit_tests
+    config_loader_test.cpp
     trading_config_test.cpp
     market_event_test.cpp
     binance_event_parser_test.cpp
@@ -91,3 +92,19 @@ add_executable(research_gbm_scenarios_test research_gbm_scenarios_test.cpp)
 target_link_libraries(research_gbm_scenarios_test PRIVATE QuantXCore::research gtest gtest_main)
 target_compile_options(research_gbm_scenarios_test PRIVATE -Wpedantic)
 gtest_discover_tests(research_gbm_scenarios_test)
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+    add_test(
+        NAME check_balance_unit_tests
+        COMMAND ${Python3_EXECUTABLE} -B -m unittest discover
+            -s ${CMAKE_CURRENT_SOURCE_DIR}
+            -p test_check_balance.py
+            -v
+    )
+    set_tests_properties(check_balance_unit_tests PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    )
+else()
+    message(WARNING "Python3 interpreter not found; check_balance_unit_tests will not be registered with CTest.")
+endif()
