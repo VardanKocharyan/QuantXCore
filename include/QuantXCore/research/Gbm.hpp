@@ -25,6 +25,11 @@ struct GbmFit {
 // Require at least two finite returns from ordered, nonoverlapping intervals.
 // Gaps contribute no elapsed time.
 // Zero volatility is valid. Invalid selected increments carry their input index.
+// The series metadata must use normalization version 1, have ordered coverage,
+// and declare a consistent market, environment, price kind and clock (identity
+// fields such as dataset_id and symbol may be empty). Max age must be
+// nonnegative. These series-level errors carry no index. Every returned fit
+// satisfies the checks simulate_path applies to its fit.
 [[nodiscard]] Result<GbmFit> fit_gbm(const ReturnSeries& series, Timestamp as_of);
 
 } // namespace QuantXCore::research

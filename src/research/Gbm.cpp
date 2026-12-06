@@ -5,13 +5,23 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 #include "TimeDifference.hpp"
+#include "Validation.hpp"
 
 namespace QuantXCore::research {
 
 Result<GbmFit> fit_gbm(const ReturnSeries& series, Timestamp as_of) {
     using Code = ResearchErrorCode;
+    // Reject provenance that simulate_path would later refuse, so every fit
+    // returned here can seed a path.
+    if (auto error = detail::validate_metadata(series.metadata)) {
+        return std::move(*error);
+    }
+    if (series.max_age < Duration::zero()) {
+        return ResearchError{Code::InvalidInput, "Max age must be nonnegative"};
+    }
     auto count = std::size_t{0};
     auto calibration_start = Timestamp{};
     auto calibration_end = Timestamp{};

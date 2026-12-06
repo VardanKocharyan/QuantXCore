@@ -1,8 +1,10 @@
 add_library(QuantXCore_research
+    Validation.cpp
     Observations.cpp
     Sampling.cpp
     Returns.cpp
     Gbm.cpp
+    GbmScenarios.cpp
 )
 
 add_library(QuantXCore::research ALIAS QuantXCore_research)

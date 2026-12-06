@@ -10,11 +10,12 @@
 #include <tuple>
 #include <utility>
 
+#include "Validation.hpp"
+
 namespace QuantXCore::research {
 namespace {
 
 using Code = ResearchErrorCode;
-using config::MarketType;
 
 constexpr std::int64_t microseconds_per_unit(TimestampUnit unit) noexcept {
     switch (unit) {
@@ -24,63 +25,6 @@ constexpr std::int64_t microseconds_per_unit(TimestampUnit unit) noexcept {
         case TimestampUnit::Unspecified: return 0;
     }
     return 0;
-}
-
-std::optional<ResearchError> validate_source_spec(const SourceSpec& spec) {
-    if (spec.dataset_id.empty() || spec.source.empty() || spec.symbol.empty()) {
-        return ResearchError{Code::InvalidInput, "Dataset ID, source, and symbol are required"};
-    }
-    if (spec.symbol != "BTCUSDT" ||
-        (spec.market_type != MarketType::Spot && spec.market_type != MarketType::UsdMFutures)) {
-        return ResearchError{Code::UnsupportedCombination, "Expected BTCUSDT Spot or USD-M Futures"};
-    }
-    if (microseconds_per_unit(spec.timestamp_unit) == 0) {
-        return ResearchError{Code::InvalidInput, "A supported source timestamp unit is required"};
-    }
-    if (spec.availability_policy != AvailabilityPolicy::RequireReceiveTime &&
-        spec.availability_policy != AvailabilityPolicy::AssumeAvailableAtMeasurement) {
-        return ResearchError{Code::InvalidInput, "Unknown availability policy"};
-    }
-
-    switch (spec.environment) {
-        case SourceEnvironment::Production:
-        case SourceEnvironment::Synthetic:
-            break;
-        case SourceEnvironment::SpotTestnet:
-            if (spec.market_type != MarketType::Spot) {
-                return ResearchError{Code::UnsupportedCombination, "Spot Testnet requires Spot data"};
-            }
-            break;
-        case SourceEnvironment::FuturesTestnet:
-            if (spec.market_type != MarketType::UsdMFutures) {
-                return ResearchError{Code::UnsupportedCombination, "Futures Testnet requires Futures data"};
-            }
-            break;
-        case SourceEnvironment::Unspecified:
-        default:
-            return ResearchError{Code::InvalidInput, "A supported source environment is required"};
-    }
-
-    switch (spec.price_kind) {
-        case PriceKind::Trade:
-        case PriceKind::QuoteMidpoint:
-            break;
-        case PriceKind::FuturesMark:
-            if (spec.market_type != MarketType::UsdMFutures) {
-                return ResearchError{Code::UnsupportedCombination, "Mark prices require Futures data"};
-            }
-            break;
-        default:
-            return ResearchError{Code::InvalidInput, "Unknown price kind"};
-    }
-    if (spec.measurement_clock == MeasurementClock::Receipt) {
-        if (spec.market_type != MarketType::Spot || spec.price_kind != PriceKind::QuoteMidpoint) {
-            return ResearchError{Code::UnsupportedCombination, "Receipt-clock series require Spot quotes"};
-        }
-    } else if (spec.measurement_clock != MeasurementClock::Exchange) {
-        return ResearchError{Code::InvalidInput, "Unknown measurement clock"};
-    }
-    return std::nullopt;
 }
 
 bool positive_price(double price) noexcept {
@@ -205,7 +149,7 @@ ObservationSeries::ObservationSeries(DatasetMetadata metadata, std::vector<Obser
     : metadata_(std::move(metadata)), observations_(std::move(observations)) {}
 
 Result<ObservationSeries> normalize(std::span<const SourceObservation> source, const SourceSpec& spec) {
-    if (auto error = validate_source_spec(spec)) {
+    if (auto error = detail::validate_source_spec(spec, detail::SourceCompleteness::Complete)) {
         return std::move(*error);
     }
     if (source.empty()) {

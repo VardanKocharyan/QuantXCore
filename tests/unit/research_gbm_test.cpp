@@ -196,4 +196,45 @@ TEST(ResearchGbmTest, ReportsUnrepresentableParameters) {
     expect_error(fit_gbm(two_returns(Duration{1}, Duration{1}, max, max), Timestamp::max()), Code::NumericalFailure);
 }
 
+TEST(ResearchGbmTest, RejectsInconsistentSeriesProvenanceWithoutAnIndex) {
+    using QuantXCore::config::MarketType;
+    const auto valid = two_returns(year, year, -0.25, 0.5);
+    ASSERT_TRUE(std::holds_alternative<GbmFit>(fit_gbm(valid, Timestamp::max())));
+
+    auto negative_age = valid;
+    negative_age.max_age = Duration{-1};
+    expect_error(fit_gbm(negative_age, Timestamp::max()), Code::InvalidInput);
+
+    for (const std::uint32_t version : {0u, 2u}) {
+        auto bad = valid;
+        bad.metadata.normalization_version = version;
+        expect_error(fit_gbm(bad, Timestamp::max()), Code::UnsupportedCombination);
+    }
+
+    auto inverted_coverage = valid;
+    inverted_coverage.metadata.first_measurement = Timestamp{Duration{2}};
+    inverted_coverage.metadata.last_measurement = Timestamp{Duration{1}};
+    expect_error(fit_gbm(inverted_coverage, Timestamp::max()), Code::InvalidInput);
+
+    auto spot_mark = valid;
+    spot_mark.metadata.source.price_kind = PriceKind::FuturesMark;
+    expect_error(fit_gbm(spot_mark, Timestamp::max()), Code::UnsupportedCombination);
+
+    auto futures_spot_testnet = valid;
+    futures_spot_testnet.metadata.source.market_type = MarketType::UsdMFutures;
+    futures_spot_testnet.metadata.source.environment = SourceEnvironment::SpotTestnet;
+    expect_error(fit_gbm(futures_spot_testnet, Timestamp::max()), Code::UnsupportedCombination);
+
+    auto futures_mark = valid;
+    futures_mark.metadata.source.market_type = MarketType::UsdMFutures;
+    futures_mark.metadata.source.price_kind = PriceKind::FuturesMark;
+    futures_mark.metadata.source.environment = SourceEnvironment::FuturesTestnet;
+    EXPECT_TRUE(std::holds_alternative<GbmFit>(fit_gbm(futures_mark, Timestamp::max())));
+
+    // Series-level provenance is checked before any increment is selected.
+    auto invalid_and_late = negative_age;
+    invalid_and_late.returns[1].log_return = std::numeric_limits<double>::quiet_NaN();
+    expect_error(fit_gbm(invalid_and_late, Timestamp::max()), Code::InvalidInput);
+}
+
 } // namespace
