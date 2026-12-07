@@ -2,11 +2,14 @@
 
 #include <cstdlib>
 #include <chrono>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -59,6 +62,26 @@ void dispatch_test_message(
     QuantXCore::data::detail::process_market_message(
         stream, payload, received_time, events, ticks,
         [&] { return event_callback; }, [&] { return tick_callback; });
+}
+
+MarketTick make_tick(std::uint64_t id) {
+    MarketTick tick;
+    tick.timestamp = 1'700'000'000'000ULL + id;
+    tick.symbol = (id % 2u == 0u) ? "BTCUSDT" : "ETHUSDT";
+    tick.price = 50'000.0 + static_cast<double>(id) * 0.25;
+    tick.volume = 0.1 + static_cast<double>(id) * 0.01;
+    tick.isBuyerMaker = (id % 3u == 0u);
+    tick.trade_id = id;
+    return tick;
+}
+
+void expect_tick_eq(const MarketTick& actual, const MarketTick& expected) {
+    EXPECT_EQ(actual.timestamp, expected.timestamp);
+    EXPECT_EQ(actual.symbol, expected.symbol);
+    EXPECT_DOUBLE_EQ(actual.price, expected.price);
+    EXPECT_DOUBLE_EQ(actual.volume, expected.volume);
+    EXPECT_EQ(actual.isBuyerMaker, expected.isBuyerMaker);
+    EXPECT_EQ(actual.trade_id, expected.trade_id);
 }
 
 } // namespace
@@ -354,6 +377,162 @@ TEST(MarketEventQueueTest, ZeroCapacitySafelyDiscardsEvents) {
     MarketEvent event;
     EXPECT_FALSE(queue.try_pop(event));
     EXPECT_FALSE(queue.wait_pop(event, 1ms));
+}
+
+TEST(MarketTickQueueTest, ZeroCapacitySafelyDiscardsTicks) {
+    MarketTickQueue queue(0);
+    EXPECT_EQ(queue.size(), 0u);
+
+    queue.push(make_tick(1));
+    queue.push(make_tick(2));
+    queue.push(make_tick(3));
+    EXPECT_EQ(queue.size(), 0u);
+
+    const MarketTick sentinel = make_tick(999);
+    MarketTick tick = sentinel;
+    EXPECT_FALSE(queue.try_pop(tick));
+    expect_tick_eq(tick, sentinel);
+
+    EXPECT_FALSE(queue.wait_pop(tick, 1ms));
+    expect_tick_eq(tick, sentinel);
+    EXPECT_EQ(queue.size(), 0u);
+}
+
+TEST(MarketTickQueueTest, PreservesFifoAndSupportsTryPopAndTimedWait) {
+    MarketTickQueue queue(3);
+    const MarketTick first = make_tick(10);
+    const MarketTick second = make_tick(20);
+    const MarketTick third = make_tick(30);
+
+    queue.push(first);
+    queue.push(second);
+    queue.push(third);
+    EXPECT_EQ(queue.size(), 3u);
+
+    MarketTick tick;
+    ASSERT_TRUE(queue.try_pop(tick));
+    expect_tick_eq(tick, first);
+    EXPECT_EQ(queue.size(), 2u);
+
+    ASSERT_TRUE(queue.wait_pop(tick, 10ms));
+    expect_tick_eq(tick, second);
+    EXPECT_EQ(queue.size(), 1u);
+
+    ASSERT_TRUE(queue.try_pop(tick));
+    expect_tick_eq(tick, third);
+    EXPECT_EQ(queue.size(), 0u);
+
+    const MarketTick sentinel = make_tick(999);
+    tick = sentinel;
+    EXPECT_FALSE(queue.try_pop(tick));
+    expect_tick_eq(tick, sentinel);
+    EXPECT_FALSE(queue.wait_pop(tick, 1ms));
+    expect_tick_eq(tick, sentinel);
+}
+
+TEST(MarketTickQueueTest, DropsOldestWhenAtCapacity) {
+    MarketTickQueue queue(2);
+    queue.push(make_tick(1));
+    queue.push(make_tick(2));
+    queue.push(make_tick(3));
+    queue.push(make_tick(4));
+    EXPECT_EQ(queue.size(), 2u);
+
+    MarketTick tick;
+    ASSERT_TRUE(queue.try_pop(tick));
+    expect_tick_eq(tick, make_tick(3));
+    ASSERT_TRUE(queue.try_pop(tick));
+    expect_tick_eq(tick, make_tick(4));
+    EXPECT_EQ(queue.size(), 0u);
+    EXPECT_FALSE(queue.try_pop(tick));
+
+    MarketTickQueue single(1);
+    single.push(make_tick(100));
+    EXPECT_EQ(single.size(), 1u);
+    single.push(make_tick(101));
+    single.push(make_tick(102));
+    EXPECT_EQ(single.size(), 1u);
+
+    ASSERT_TRUE(single.try_pop(tick));
+    expect_tick_eq(tick, make_tick(102));
+    EXPECT_EQ(single.size(), 0u);
+    EXPECT_FALSE(single.try_pop(tick));
+}
+
+TEST(MarketTickQueueTest, WaitPopUnblocksWhenProducerPushesTick) {
+    MarketTickQueue queue(2);
+    const MarketTick expected = make_tick(42);
+
+    std::thread producer([&] {
+        std::this_thread::sleep_for(10ms);
+        queue.push(expected);
+    });
+
+    MarketTick actual;
+    const bool popped = queue.wait_pop(actual, 500ms);
+    producer.join();
+
+    ASSERT_TRUE(popped);
+    expect_tick_eq(actual, expected);
+    EXPECT_EQ(queue.size(), 0u);
+}
+
+TEST(MarketTickQueueTest, RandomizedOperationsMatchBoundedFifoOracle) {
+    const std::vector<std::size_t> capacities{0u, 1u, 2u, 3u, 5u, 16u};
+    const MarketTick sentinel = make_tick(999'999u);
+
+    for (const std::size_t capacity : capacities) {
+        for (std::uint32_t seed = 1u; seed <= 4u; ++seed) {
+            SCOPED_TRACE(::testing::Message()
+                         << "capacity=" << capacity << " seed=" << seed);
+            MarketTickQueue queue(capacity);
+            std::deque<MarketTick> model;
+            std::mt19937 rng(seed * 1009u + static_cast<std::uint32_t>(capacity));
+            std::uniform_int_distribution<int> op_dist(0, 9);
+            std::uint64_t next_id = 1u;
+
+            for (int step = 0; step < 200; ++step) {
+                const int op = op_dist(rng);
+                if (op < 5) {
+                    const MarketTick tick = make_tick(next_id++);
+                    queue.push(tick);
+                    if (capacity > 0u) {
+                        if (model.size() >= capacity) {
+                            model.pop_front();
+                        }
+                        model.push_back(tick);
+                    }
+                } else {
+                    MarketTick actual = sentinel;
+                    const bool popped = (op < 8)
+                        ? queue.try_pop(actual)
+                        : queue.wait_pop(actual, 0ms);
+                    if (model.empty()) {
+                        EXPECT_FALSE(popped);
+                        expect_tick_eq(actual, sentinel);
+                    } else {
+                        ASSERT_TRUE(popped);
+                        expect_tick_eq(actual, model.front());
+                        model.pop_front();
+                    }
+                }
+
+                ASSERT_EQ(queue.size(), model.size());
+                ASSERT_LE(queue.size(), capacity);
+            }
+
+            while (!model.empty()) {
+                MarketTick actual;
+                ASSERT_TRUE(queue.try_pop(actual));
+                expect_tick_eq(actual, model.front());
+                model.pop_front();
+            }
+            EXPECT_EQ(queue.size(), 0u);
+            MarketTick leftover = sentinel;
+            EXPECT_FALSE(queue.try_pop(leftover));
+            expect_tick_eq(leftover, sentinel);
+        }
+    }
 }
 
 TEST_F(BinanceStreamerLiveTest, ReceivesLiveTicksViaQueue) {

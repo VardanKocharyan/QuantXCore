@@ -220,6 +220,9 @@ void detail::process_market_message(
 MarketTickQueue::MarketTickQueue(std::size_t capacity) : capacity_(capacity) {}
 
 void MarketTickQueue::push(MarketTick tick) {
+    if (capacity_ == 0) {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (buffer_.size() >= capacity_) {
