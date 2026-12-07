@@ -52,8 +52,9 @@ struct BinanceStreamerConfig {
  *        execution on the hot I/O path.
  *
  * Overflow policy: drops the oldest element to bound memory and keep the
- * producer (network thread) non-blocking. Always populated regardless of
- * whether a callback is also registered on BinanceStreamer.
+ * producer (network thread) non-blocking. A zero-capacity queue safely
+ * discards every pushed tick. Always populated (when capacity is non-zero)
+ * regardless of whether a callback is also registered on BinanceStreamer.
  */
 class MarketTickQueue {
 public:
