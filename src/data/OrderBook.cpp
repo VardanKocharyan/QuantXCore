@@ -2,60 +2,116 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <numeric>
+#include <shared_mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace QuantXCore::data {
 
 namespace {
-// Quantities at or below this are treated as "zero" for level-removal
-// purposes, guarding against floating point noise from upstream parsers.
-constexpr double kZeroQuantityEpsilon = 1e-9;
-
 using BidMap = std::map<double, double, std::greater<double>>;
 using AskMap = std::map<double, double>;
 
-template <typename Map>
-void apply_levels(Map& levels, const std::vector<PriceLevel>& updates) {
-    for (const auto& level : updates) {
-        if (level.quantity <= kZeroQuantityEpsilon) {
-            levels.erase(level.price);
-        } else {
-            levels[level.price] = level.quantity;
-        }
+void validate_side(Side side) {
+    if (side != Side::Buy && side != Side::Sell) {
+        throw std::invalid_argument("OrderBook side is invalid");
     }
 }
 
-void apply_delta_to_maps(BidMap& bids, AskMap& asks, const OrderBookDelta& delta) {
-    apply_levels(bids, delta.bids);
-    apply_levels(asks, delta.asks);
+void validate_level(double price, double quantity) {
+    if (!std::isfinite(price) || price <= 0.0 ||
+        !std::isfinite(quantity) || quantity < 0.0) {
+        throw std::invalid_argument("OrderBook level has invalid price or quantity");
+    }
 }
 
 void validate_levels(const std::vector<PriceLevel>& levels) {
     for (const auto& level : levels) {
-        if (!std::isfinite(level.price) || level.price <= 0.0 ||
-            !std::isfinite(level.quantity)) {
-            throw std::invalid_argument("OrderBook level has invalid price or quantity");
+        validate_level(level.price, level.quantity);
+    }
+}
+
+template <typename Map>
+void apply_levels(Map& levels, const std::vector<PriceLevel>& updates) {
+    for (const auto& level : updates) {
+        if (level.quantity == 0.0) {
+            levels.erase(level.price);
+        } else {
+            levels.insert_or_assign(level.price, level.quantity);
+        }
+    }
+}
+
+template <typename Map>
+void stage_delta_side(Map& staged, const std::vector<PriceLevel>& updates) {
+    for (const auto& level : updates) {
+        // Sequential last-write-wins; exact zero (+0.0 or -0.0) acts as an erase sentinel.
+        staged.insert_or_assign(level.price, level.quantity);
+    }
+}
+
+template <typename Map>
+void commit_staged_side(Map& live, Map& staged) {
+    using Alloc = typename Map::allocator_type;
+    using Compare = typename Map::key_compare;
+    using Node = typename Map::node_type;
+
+    // Compile-time verification of C++20 [associative.reqmts] allocation-free,
+    // non-throwing commit preconditions:
+    // - extract(const_iterator) neither allocates nor throws.
+    // - insert(node_type&&) never allocates; requires equal allocators
+    //   (guaranteed unconditionally by is_always_equal) and non-throwing Compare.
+    // - erase(const key_type&) never allocates; throws only if Compare throws.
+    // - std::less<double> / std::greater<double> compare built-in doubles via
+    //   < / >, which cannot throw.
+    static_assert(std::is_same_v<typename Map::key_type, double>);
+    static_assert(std::is_same_v<typename Map::mapped_type, double>);
+    static_assert(std::is_same_v<Compare, std::less<double>> ||
+                  std::is_same_v<Compare, std::greater<double>>);
+    static_assert(std::is_same_v<Alloc, std::allocator<std::pair<const double, double>>>);
+    static_assert(std::allocator_traits<Alloc>::is_always_equal::value);
+    static_assert(std::is_nothrow_move_constructible_v<Node>);
+    static_assert(std::is_nothrow_move_assignable_v<Node>);
+    static_assert(std::is_nothrow_destructible_v<Node>);
+    static_assert(std::is_nothrow_copy_assignable_v<typename Map::mapped_type>);
+    static_assert(std::is_nothrow_swappable_v<Compare>);
+    static_assert(std::is_nothrow_swappable_v<Map>);
+
+    while (!staged.empty()) {
+        auto node = staged.extract(staged.begin());
+        if (node.mapped() == 0.0) {
+            live.erase(node.key());
+        } else {
+            auto result = live.insert(std::move(node));
+            if (!result.inserted) {
+                result.position->second = result.node.mapped();
+            }
         }
     }
 }
 } // namespace
 
 void OrderBook::update_level(Side side, double price, double quantity) {
-    std::unique_lock lock(mutex_);
+    validate_side(side);
+    validate_level(price, quantity);
 
+    std::unique_lock lock(mutex_);
     if (side == Side::Buy) {
-        if (quantity <= kZeroQuantityEpsilon) {
+        if (quantity == 0.0) {
             bids_.erase(price);
         } else {
-            bids_[price] = quantity;
+            bids_.insert_or_assign(price, quantity);
         }
     } else {
-        if (quantity <= kZeroQuantityEpsilon) {
+        if (quantity == 0.0) {
             asks_.erase(price);
         } else {
-            asks_[price] = quantity;
+            asks_.insert_or_assign(price, quantity);
         }
     }
     ++version_;
@@ -64,57 +120,55 @@ void OrderBook::update_level(Side side, double price, double quantity) {
 void OrderBook::apply_delta(const OrderBookDelta& delta) {
     validate_levels(delta.bids);
     validate_levels(delta.asks);
-    for (;;) {
-        BidMap prepared_bids;
-        AskMap prepared_asks;
-        std::uint64_t observed_version{};
-        {
-            std::shared_lock lock(mutex_);
-            prepared_bids = bids_;
-            prepared_asks = asks_;
-            observed_version = version_;
-        }
 
-        apply_delta_to_maps(prepared_bids, prepared_asks, delta);
+    BidMap staged_bids;
+    AskMap staged_asks;
+    stage_delta_side(staged_bids, delta.bids);
+    stage_delta_side(staged_asks, delta.asks);
 
-        std::unique_lock lock(mutex_);
-        if (version_ != observed_version) {
-            continue;
-        }
-        bids_.swap(prepared_bids);
-        asks_.swap(prepared_asks);
-        ++version_;
-        return;
-    }
+    std::unique_lock lock(mutex_);
+    commit_staged_side(bids_, staged_bids);
+    commit_staged_side(asks_, staged_asks);
+    ++version_;
 }
 
 void OrderBook::replace_and_replay(
     const std::vector<PriceLevel>& snapshot_bids,
     const std::vector<PriceLevel>& snapshot_asks,
     const std::vector<OrderBookDelta>& replay_deltas) {
-    BidMap prepared_bids;
-    AskMap prepared_asks;
     validate_levels(snapshot_bids);
     validate_levels(snapshot_asks);
-    apply_levels(prepared_bids, snapshot_bids);
-    apply_levels(prepared_asks, snapshot_asks);
     for (const auto& delta : replay_deltas) {
         validate_levels(delta.bids);
         validate_levels(delta.asks);
-        apply_delta_to_maps(prepared_bids, prepared_asks, delta);
     }
 
-    std::unique_lock lock(mutex_);
-    bids_.swap(prepared_bids);
-    asks_.swap(prepared_asks);
-    ++version_;
+    BidMap prepared_bids;
+    AskMap prepared_asks;
+    apply_levels(prepared_bids, snapshot_bids);
+    apply_levels(prepared_asks, snapshot_asks);
+    for (const auto& delta : replay_deltas) {
+        apply_levels(prepared_bids, delta.bids);
+        apply_levels(prepared_asks, delta.asks);
+    }
+
+    {
+        std::unique_lock lock(mutex_);
+        bids_.swap(prepared_bids);
+        asks_.swap(prepared_asks);
+        ++version_;
+    }
 }
 
 void OrderBook::clear() {
-    std::unique_lock lock(mutex_);
-    bids_.clear();
-    asks_.clear();
-    ++version_;
+    BidMap displaced_bids;
+    AskMap displaced_asks;
+    {
+        std::unique_lock lock(mutex_);
+        bids_.swap(displaced_bids);
+        asks_.swap(displaced_asks);
+        ++version_;
+    }
 }
 
 std::optional<PriceLevel> OrderBook::best_bid_locked() const {
@@ -133,6 +187,13 @@ std::optional<PriceLevel> OrderBook::best_ask_locked() const {
     return PriceLevel{price, qty};
 }
 
+bool OrderBook::is_crossed() const {
+    std::shared_lock lock(mutex_);
+    const auto bid = best_bid_locked();
+    const auto ask = best_ask_locked();
+    return bid.has_value() && ask.has_value() && bid->price > ask->price;
+}
+
 std::optional<PriceLevel> OrderBook::get_best_bid() const {
     std::shared_lock lock(mutex_);
     return best_bid_locked();
@@ -147,7 +208,7 @@ std::optional<double> OrderBook::get_spread() const {
     std::shared_lock lock(mutex_);
     const auto bid = best_bid_locked();
     const auto ask = best_ask_locked();
-    if (!bid || !ask) {
+    if (!bid || !ask || bid->price > ask->price) {
         return std::nullopt;
     }
     return ask->price - bid->price;
@@ -157,53 +218,96 @@ std::optional<double> OrderBook::get_mid_price() const {
     std::shared_lock lock(mutex_);
     const auto bid = best_bid_locked();
     const auto ask = best_ask_locked();
-    if (!bid || !ask) {
+    if (!bid || !ask || bid->price > ask->price) {
         return std::nullopt;
     }
-    return (ask->price + bid->price) / 2.0;
+    return std::midpoint(bid->price, ask->price);
 }
 
 std::optional<double> OrderBook::get_micro_price() const {
     std::shared_lock lock(mutex_);
     const auto bid = best_bid_locked();
     const auto ask = best_ask_locked();
-    if (!bid || !ask) {
+    if (!bid || !ask || bid->price > ask->price) {
+        return std::nullopt;
+    }
+    if (bid->price == ask->price) {
+        return bid->price;
+    }
+    if (bid->quantity == ask->quantity) {
+        return std::midpoint(bid->price, ask->price);
+    }
+
+    const double scale_max = std::max(bid->quantity, ask->quantity);
+    if (scale_max <= 0.0) {
         return std::nullopt;
     }
 
-    const double denom = bid->quantity + ask->quantity;
+    int exp = 0;
+    (void)std::frexp(scale_max, &exp);
+    const double scaled_bid_qty = std::ldexp(bid->quantity, -exp);
+    const double scaled_ask_qty = std::ldexp(ask->quantity, -exp);
+    const double denom = scaled_bid_qty + scaled_ask_qty;
     if (denom <= 0.0) {
         return std::nullopt;
     }
 
-    return (bid->price * ask->quantity + ask->price * bid->quantity) / denom;
+    const double spread = ask->price - bid->price;
+    const double result = (scaled_bid_qty <= scaled_ask_qty)
+        ? (bid->price + spread * (scaled_bid_qty / denom))
+        : (ask->price - spread * (scaled_ask_qty / denom));
+    return std::clamp(result, bid->price, ask->price);
 }
 
 double OrderBook::get_imbalance(std::size_t depth) const {
     std::shared_lock lock(mutex_);
 
-    double bid_volume = 0.0;
+    if (depth == 0 || (bids_.empty() && asks_.empty())) {
+        return 0.0;
+    }
+    if (bids_.empty()) {
+        return -1.0;
+    }
+    if (asks_.empty()) {
+        return 1.0;
+    }
+
+    double max_qty = 0.0;
     std::size_t count = 0;
-    for (const auto& [price, qty] : bids_) {
-        if (count >= depth) break;
-        bid_volume += qty;
-        ++count;
+    for (auto it = bids_.begin(); it != bids_.end() && count < depth; ++it, ++count) {
+        max_qty = std::max(max_qty, it->second);
     }
 
-    double ask_volume = 0.0;
     count = 0;
-    for (const auto& [price, qty] : asks_) {
-        if (count >= depth) break;
-        ask_volume += qty;
-        ++count;
+    for (auto it = asks_.begin(); it != asks_.end() && count < depth; ++it, ++count) {
+        max_qty = std::max(max_qty, it->second);
     }
 
-    const double denom = bid_volume + ask_volume;
+    if (max_qty <= 0.0) {
+        return 0.0;
+    }
+
+    int exp = 0;
+    (void)std::frexp(max_qty, &exp);
+
+    double scaled_bid = 0.0;
+    count = 0;
+    for (auto it = bids_.begin(); it != bids_.end() && count < depth; ++it, ++count) {
+        scaled_bid += std::ldexp(it->second, -exp);
+    }
+
+    double scaled_ask = 0.0;
+    count = 0;
+    for (auto it = asks_.begin(); it != asks_.end() && count < depth; ++it, ++count) {
+        scaled_ask += std::ldexp(it->second, -exp);
+    }
+
+    const double denom = scaled_bid + scaled_ask;
     if (denom <= 0.0) {
         return 0.0;
     }
 
-    return (bid_volume - ask_volume) / denom;
+    return std::clamp((scaled_bid - scaled_ask) / denom, -1.0, 1.0);
 }
 
 std::vector<PriceLevel> OrderBook::get_bids(std::size_t depth) const {
