@@ -2,14 +2,36 @@
 
 #include <cmath>
 #include <limits>
-#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace QuantXCore::data {
 
-using json = nlohmann::json;
-
 namespace {
+
+[[nodiscard]] bool is_valid_symbol(std::string_view symbol) noexcept {
+    if (symbol.empty()) {
+        return false;
+    }
+    for (const char c : symbol) {
+        const auto uc = static_cast<unsigned char>(c);
+        // Require printable non-whitespace ASCII (0x21-0x7E); matches BinanceEventParser.
+        if (uc <= 0x20U || uc >= 0x7FU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool is_supported_market(config::MarketType market) noexcept {
+    switch (market) {
+        case config::MarketType::Spot:
+        case config::MarketType::UsdMFutures:
+            return true;
+    }
+    return false;
+}
 
 bool valid_price_levels(const std::vector<PriceLevel>& levels) noexcept {
     for (const auto& level : levels) {
@@ -21,6 +43,14 @@ bool valid_price_levels(const std::vector<PriceLevel>& levels) noexcept {
     return true;
 }
 
+[[nodiscard]] constexpr bool spot_has_gap(std::uint64_t expected_prev_id,
+                                          std::uint64_t first_update_id) noexcept {
+    // True iff first_update_id > expected_prev_id + 1, without uint64_t wraparound.
+    return expected_prev_id == std::numeric_limits<std::uint64_t>::max()
+               ? true
+               : first_update_id > expected_prev_id + 1;
+}
+
 OrderBookDelta to_delta(const DepthEvent& event) {
     return OrderBookDelta{event.bids, event.asks};
 }
@@ -29,18 +59,30 @@ OrderBookDelta to_delta(const DepthEvent& event) {
 
 OrderBookSync::OrderBookSync(std::string symbol, config::MarketType market,
                              OrderBook& target_book)
-    : symbol_(std::move(symbol)), market_(market), book_(target_book) {}
+    : symbol_(std::move(symbol)), market_(market), book_(target_book) {
+    if (!is_valid_symbol(symbol_)) {
+        throw std::invalid_argument(
+            "OrderBookSync symbol must be non-empty printable ASCII without whitespace");
+    }
+    if (!is_supported_market(market_)) {
+        throw std::invalid_argument("OrderBookSync market type is not supported");
+    }
+    if (book_.bid_level_count() != 0 || book_.ask_level_count() != 0) {
+        throw std::invalid_argument("OrderBookSync requires an initially empty OrderBook");
+    }
+}
 
 bool OrderBookSync::valid_levels(const std::vector<PriceLevel>& bids,
                                  const std::vector<PriceLevel>& asks) const noexcept {
     return valid_price_levels(bids) && valid_price_levels(asks);
 }
 
-SyncResult OrderBookSync::require_recovery() {
+SyncResult OrderBookSync::require_recovery(RecoveryReason reason) {
     book_.clear();
     buffer_.clear();
     last_applied_update_id_ = 0;
     state_ = SyncState::RecoveryRequired;
+    recovery_reason_ = reason;
     return SyncResult::RecoveryRequired;
 }
 
@@ -50,15 +92,26 @@ SyncResult OrderBookSync::process_depth_event(const DepthEvent& event) {
     if (event.symbol != symbol_) {
         return SyncResult::IgnoredWrongSymbol;
     }
+    if (state_ == SyncState::RecoveryRequired) {
+        return SyncResult::RecoveryRequired;
+    }
     if (event.event_type != "depthUpdate" ||
         event.first_update_id > event.final_update_id ||
         !valid_levels(event.bids, event.asks)) {
-        return require_recovery();
+        return require_recovery(RecoveryReason::InvalidEvent);
+    }
+    if (market_ == config::MarketType::UsdMFutures) {
+        if (!event.pu_update_id) {
+            return require_recovery(RecoveryReason::MissingPreviousUpdateId);
+        }
+        if (*event.pu_update_id >= event.first_update_id) {
+            return require_recovery(RecoveryReason::InvalidEvent);
+        }
     }
 
-    if (state_ != SyncState::InSync) {
+    if (state_ == SyncState::Buffering) {
         if (buffer_.size() >= kMaxBufferSize) {
-            return require_recovery();
+            return require_recovery(RecoveryReason::BufferOverflow);
         }
         buffer_.push_back(event);
         return SyncResult::Buffered;
@@ -69,14 +122,11 @@ SyncResult OrderBookSync::process_depth_event(const DepthEvent& event) {
     }
 
     if (market_ == config::MarketType::Spot) {
-        if (last_applied_update_id_ == std::numeric_limits<std::uint64_t>::max() ||
-            event.first_update_id > last_applied_update_id_ + 1) {
-            return require_recovery();
+        if (spot_has_gap(last_applied_update_id_, event.first_update_id)) {
+            return require_recovery(RecoveryReason::SequenceGap);
         }
-    } else {
-        if (!event.pu_update_id || *event.pu_update_id != last_applied_update_id_) {
-            return require_recovery();
-        }
+    } else if (*event.pu_update_id != last_applied_update_id_) {
+        return require_recovery(RecoveryReason::PreviousUpdateIdMismatch);
     }
 
     book_.apply_delta(to_delta(event));
@@ -84,40 +134,12 @@ SyncResult OrderBookSync::process_depth_event(const DepthEvent& event) {
     return SyncResult::Applied;
 }
 
-bool OrderBookSync::process_json_payload(const std::string& json_str) {
-    try {
-        auto j = json::parse(json_str);
-        if (j.contains("data")) j = j.at("data");
-        if (!j.is_object() || !j.contains("e") || j.at("e") != "depthUpdate") {
-            return false;
-        }
-
-        DepthEvent event;
-        event.event_type = j.at("e").get<std::string>();
-        if (j.contains("E")) event.event_time_ms = j.at("E").get<std::int64_t>();
-        event.symbol = j.at("s").get<std::string>();
-        event.first_update_id = j.at("U").get<std::uint64_t>();
-        event.final_update_id = j.at("u").get<std::uint64_t>();
-        if (j.contains("pu")) event.pu_update_id = j.at("pu").get<std::uint64_t>();
-
-        const auto read_side = [](const json& side, std::vector<PriceLevel>& out) {
-            for (const auto& item : side) {
-                out.push_back({std::stod(item.at(0).get<std::string>()),
-                               std::stod(item.at(1).get<std::string>())});
-            }
-        };
-        read_side(j.at("b"), event.bids);
-        read_side(j.at("a"), event.asks);
-        (void)process_depth_event(event);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
     std::lock_guard<std::mutex> lock(sync_mutex_);
 
+    if (state_ != SyncState::Buffering) {
+        return SyncResult::InvalidState;
+    }
     if (!valid_levels(snapshot.bids, snapshot.asks)) {
         return SyncResult::InvalidSnapshot;
     }
@@ -127,17 +149,17 @@ SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
         const auto& event = buffer_[i];
         if (market_ == config::MarketType::Spot) {
             if (event.final_update_id <= snapshot.last_update_id) continue;
-            // Spot bootstrap requires the first non-stale event to overlap
-            // the snapshot update ID itself: U <= L < u. This is distinct
-            // from live continuity, where a gap is U > last_applied_id + 1.
-            if (event.first_update_id > snapshot.last_update_id) {
-                return SyncResult::SnapshotNotBridged;
+            // Spot bootstrap requires the first non-stale event (u > L, i.e., u >= L + 1)
+            // to satisfy U <= L + 1, including the U == L + 1 idle-connect boundary.
+            if (spot_has_gap(snapshot.last_update_id, event.first_update_id)) {
+                return SyncResult::SnapshotTooOld;
             }
         } else {
             if (event.final_update_id < snapshot.last_update_id) continue;
-            if (event.first_update_id > snapshot.last_update_id ||
-                event.final_update_id < snapshot.last_update_id) {
-                return SyncResult::SnapshotNotBridged;
+            // USDⓈ-M Futures bootstrap requires the first non-stale event (u >= L)
+            // to satisfy U <= L <= u.
+            if (event.first_update_id > snapshot.last_update_id) {
+                return SyncResult::SnapshotTooOld;
             }
         }
         bridge_index = i;
@@ -145,7 +167,7 @@ SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
     }
 
     if (bridge_index == buffer_.size()) {
-        return SyncResult::SnapshotNotBridged;
+        return SyncResult::SnapshotAheadOfBuffer;
     }
 
     std::vector<OrderBookDelta> replay;
@@ -156,18 +178,24 @@ SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
         if (event.symbol != symbol_ || event.event_type != "depthUpdate" ||
             event.first_update_id > event.final_update_id ||
             !valid_levels(event.bids, event.asks)) {
-            return require_recovery();
+            return require_recovery(RecoveryReason::InvalidEvent);
+        }
+        if (market_ == config::MarketType::UsdMFutures) {
+            if (!event.pu_update_id) {
+                return require_recovery(RecoveryReason::MissingPreviousUpdateId);
+            }
+            if (*event.pu_update_id >= event.first_update_id) {
+                return require_recovery(RecoveryReason::InvalidEvent);
+            }
         }
 
         if (event.final_update_id <= validated_id) continue;
         if (market_ == config::MarketType::Spot) {
-            if (validated_id == std::numeric_limits<std::uint64_t>::max() ||
-                event.first_update_id > validated_id + 1) {
-                return require_recovery();
+            if (spot_has_gap(validated_id, event.first_update_id)) {
+                return require_recovery(RecoveryReason::SequenceGap);
             }
-        } else if (i != bridge_index &&
-                   (!event.pu_update_id || *event.pu_update_id != validated_id)) {
-            return require_recovery();
+        } else if (i != bridge_index && *event.pu_update_id != validated_id) {
+            return require_recovery(RecoveryReason::PreviousUpdateIdMismatch);
         }
 
         replay.push_back(to_delta(event));
@@ -178,12 +206,14 @@ SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
     last_applied_update_id_ = validated_id;
     buffer_.clear();
     state_ = SyncState::InSync;
+    recovery_reason_ = RecoveryReason::None;
     return SyncResult::Applied;
 }
 
 void OrderBookSync::reset() {
     std::lock_guard<std::mutex> lock(sync_mutex_);
     state_ = SyncState::Buffering;
+    recovery_reason_ = RecoveryReason::None;
     last_applied_update_id_ = 0;
     buffer_.clear();
     book_.clear();
@@ -202,6 +232,11 @@ bool OrderBookSync::is_in_sync() const noexcept {
 std::uint64_t OrderBookSync::last_applied_update_id() const noexcept {
     std::lock_guard<std::mutex> lock(sync_mutex_);
     return last_applied_update_id_;
+}
+
+RecoveryReason OrderBookSync::recovery_reason() const noexcept {
+    std::lock_guard<std::mutex> lock(sync_mutex_);
+    return recovery_reason_;
 }
 
 } // namespace QuantXCore::data
