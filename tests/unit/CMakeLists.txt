@@ -94,6 +94,21 @@ target_link_libraries(research_gbm_scenarios_test PRIVATE QuantXCore::research g
 target_compile_options(research_gbm_scenarios_test PRIVATE -Wpedantic)
 gtest_discover_tests(research_gbm_scenarios_test)
 
+add_executable(tls_utils_test tls_utils_test.cpp)
+target_include_directories(tls_utils_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(tls_utils_test PRIVATE
+    Boost::headers
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    Threads::Threads
+    gtest
+    gtest_main
+)
+target_compile_options(tls_utils_test PRIVATE -Wpedantic)
+gtest_discover_tests(tls_utils_test)
+
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
     add_test(
