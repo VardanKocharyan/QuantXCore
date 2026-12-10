@@ -7,12 +7,19 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <limits>
+#include <map>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using nlohmann::json;
@@ -1342,6 +1349,734 @@ TEST(OrderBookSyncTest, FuturesReplayPuMismatchAboveOrBelowPublishesNothingAndLa
         EXPECT_EQ(sync.last_applied_update_id(), 0u);
         EXPECT_EQ(book.bid_level_count(), 0u);
         EXPECT_EQ(book.ask_level_count(), 0u);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Independent Reference L2 Oracle & Seeded Property-Based Tests (MD-05 Task 5)
+// ---------------------------------------------------------------------
+
+class ReferenceL2Book {
+public:
+    void clear() {
+        bids_.clear();
+        asks_.clear();
+    }
+
+    void apply_levels(const std::vector<PriceLevel>& bid_updates,
+                      const std::vector<PriceLevel>& ask_updates) {
+        for (const auto& lvl : bid_updates) {
+            if (lvl.quantity == 0.0) {
+                bids_.erase(lvl.price);
+            } else {
+                bids_[lvl.price] = lvl.quantity;
+            }
+        }
+        for (const auto& lvl : ask_updates) {
+            if (lvl.quantity == 0.0) {
+                asks_.erase(lvl.price);
+            } else {
+                asks_[lvl.price] = lvl.quantity;
+            }
+        }
+    }
+
+    void replace_with_snapshot(const DepthSnapshot& snap) {
+        clear();
+        apply_levels(snap.bids, snap.asks);
+    }
+
+    void expect_matches(const OrderBook& actual, const std::string& ctx) const {
+        ASSERT_EQ(actual.bid_level_count(), bids_.size()) << ctx;
+        ASSERT_EQ(actual.ask_level_count(), asks_.size()) << ctx;
+
+        std::vector<PriceLevel> expected_bids;
+        expected_bids.reserve(bids_.size());
+        for (const auto& [p, q] : bids_) {
+            expected_bids.push_back(PriceLevel{p, q});
+        }
+        std::vector<PriceLevel> expected_asks;
+        expected_asks.reserve(asks_.size());
+        for (const auto& [p, q] : asks_) {
+            expected_asks.push_back(PriceLevel{p, q});
+        }
+
+        EXPECT_EQ(actual.get_bids(bids_.size() + 1), expected_bids) << ctx;
+        EXPECT_EQ(actual.get_asks(asks_.size() + 1), expected_asks) << ctx;
+
+        if (expected_bids.empty()) {
+            EXPECT_FALSE(actual.get_best_bid().has_value()) << ctx;
+        } else {
+            ASSERT_TRUE(actual.get_best_bid().has_value()) << ctx;
+            EXPECT_EQ(*actual.get_best_bid(), expected_bids.front()) << ctx;
+        }
+        if (expected_asks.empty()) {
+            EXPECT_FALSE(actual.get_best_ask().has_value()) << ctx;
+        } else {
+            ASSERT_TRUE(actual.get_best_ask().has_value()) << ctx;
+            EXPECT_EQ(*actual.get_best_ask(), expected_asks.front()) << ctx;
+        }
+    }
+
+private:
+    std::map<double, double, std::greater<double>> bids_;
+    std::map<double, double> asks_;
+};
+
+class ReferenceSyncOracle {
+public:
+    ReferenceSyncOracle(std::string symbol, MarketType market)
+        : symbol_(std::move(symbol)), market_(market) {}
+
+    SyncResult process_depth_event(const DepthEvent& ev) {
+        if (ev.symbol != symbol_) {
+            return SyncResult::IgnoredWrongSymbol;
+        }
+        if (state_ == SyncState::RecoveryRequired) {
+            return SyncResult::RecoveryRequired;
+        }
+        if (ev.event_type != "depthUpdate" ||
+            ev.first_update_id > ev.final_update_id ||
+            !levels_valid(ev.bids) || !levels_valid(ev.asks)) {
+            return enter_recovery(RecoveryReason::InvalidEvent);
+        }
+        if (market_ == MarketType::UsdMFutures) {
+            if (!ev.pu_update_id.has_value()) {
+                return enter_recovery(RecoveryReason::MissingPreviousUpdateId);
+            }
+            if (*ev.pu_update_id >= ev.first_update_id) {
+                return enter_recovery(RecoveryReason::InvalidEvent);
+            }
+        }
+
+        if (state_ == SyncState::Buffering) {
+            if (buffer_.size() >= 5000u) {
+                return enter_recovery(RecoveryReason::BufferOverflow);
+            }
+            buffer_.push_back(ev);
+            return SyncResult::Buffered;
+        }
+
+        if (ev.final_update_id <= last_id_) {
+            return SyncResult::IgnoredStale;
+        }
+        if (market_ == MarketType::Spot) {
+            if (last_id_ == std::numeric_limits<std::uint64_t>::max() ||
+                ev.first_update_id > last_id_ + 1) {
+                return enter_recovery(RecoveryReason::SequenceGap);
+            }
+        } else if (*ev.pu_update_id != last_id_) {
+            return enter_recovery(RecoveryReason::PreviousUpdateIdMismatch);
+        }
+
+        book_.apply_levels(ev.bids, ev.asks);
+        last_id_ = ev.final_update_id;
+        return SyncResult::Applied;
+    }
+
+    SyncResult apply_snapshot(const DepthSnapshot& snap) {
+        if (state_ != SyncState::Buffering) {
+            return SyncResult::InvalidState;
+        }
+        if (!levels_valid(snap.bids) || !levels_valid(snap.asks)) {
+            return SyncResult::InvalidSnapshot;
+        }
+
+        std::size_t bridge = buffer_.size();
+        for (std::size_t i = 0; i < buffer_.size(); ++i) {
+            const auto& ev = buffer_[i];
+            if (market_ == MarketType::Spot) {
+                if (ev.final_update_id <= snap.last_update_id) continue;
+                if (snap.last_update_id == std::numeric_limits<std::uint64_t>::max() ||
+                    ev.first_update_id > snap.last_update_id + 1) {
+                    return SyncResult::SnapshotTooOld;
+                }
+            } else {
+                if (ev.final_update_id < snap.last_update_id) continue;
+                if (ev.first_update_id > snap.last_update_id) {
+                    return SyncResult::SnapshotTooOld;
+                }
+            }
+            bridge = i;
+            break;
+        }
+
+        if (bridge == buffer_.size()) {
+            return SyncResult::SnapshotAheadOfBuffer;
+        }
+
+        ReferenceL2Book candidate;
+        candidate.replace_with_snapshot(snap);
+        std::uint64_t cursor = snap.last_update_id;
+        for (std::size_t i = bridge; i < buffer_.size(); ++i) {
+            const auto& ev = buffer_[i];
+            if (ev.final_update_id <= cursor) continue;
+            if (market_ == MarketType::Spot) {
+                if (cursor == std::numeric_limits<std::uint64_t>::max() ||
+                    ev.first_update_id > cursor + 1) {
+                    return enter_recovery(RecoveryReason::SequenceGap);
+                }
+            } else if (i != bridge && *ev.pu_update_id != cursor) {
+                return enter_recovery(RecoveryReason::PreviousUpdateIdMismatch);
+            }
+            candidate.apply_levels(ev.bids, ev.asks);
+            cursor = ev.final_update_id;
+        }
+
+        book_ = std::move(candidate);
+        last_id_ = cursor;
+        buffer_.clear();
+        state_ = SyncState::InSync;
+        reason_ = RecoveryReason::None;
+        return SyncResult::Applied;
+    }
+
+    void reset() {
+        state_ = SyncState::Buffering;
+        reason_ = RecoveryReason::None;
+        last_id_ = 0;
+        buffer_.clear();
+        book_.clear();
+    }
+
+    void verify(const OrderBookSync& sync, const OrderBook& book, const std::string& ctx) const {
+        EXPECT_EQ(sync.state(), state_) << ctx;
+        EXPECT_EQ(sync.is_in_sync(), state_ == SyncState::InSync) << ctx;
+        EXPECT_EQ(sync.recovery_reason(), reason_) << ctx;
+        EXPECT_EQ(sync.last_applied_update_id(), last_id_) << ctx;
+        book_.expect_matches(book, ctx);
+    }
+
+    SyncState state() const { return state_; }
+
+private:
+    static bool levels_valid(const std::vector<PriceLevel>& levels) {
+        for (const auto& lvl : levels) {
+            if (!std::isfinite(lvl.price) || lvl.price <= 0.0 ||
+                !std::isfinite(lvl.quantity) || lvl.quantity < 0.0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    SyncResult enter_recovery(RecoveryReason reason) {
+        book_.clear();
+        buffer_.clear();
+        last_id_ = 0;
+        state_ = SyncState::RecoveryRequired;
+        reason_ = reason;
+        return SyncResult::RecoveryRequired;
+    }
+
+    std::string symbol_;
+    MarketType market_;
+    SyncState state_{SyncState::Buffering};
+    RecoveryReason reason_{RecoveryReason::None};
+    std::uint64_t last_id_{0};
+    std::deque<DepthEvent> buffer_;
+    ReferenceL2Book book_;
+};
+
+std::vector<PriceLevel> random_levels(std::mt19937_64& rng, double base_price,
+                                      bool allow_delete) {
+    std::uniform_int_distribution<int> count_dist(0, 4);
+    std::uniform_int_distribution<int> tick_dist(0, 12);
+    std::uniform_int_distribution<int> qty_dist(1, 50);
+    std::uniform_int_distribution<int> del_dist(0, 3);
+
+    const int n = count_dist(rng);
+    std::vector<PriceLevel> out;
+    out.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        const double price = base_price + 0.5 * static_cast<double>(tick_dist(rng));
+        const double qty =
+            (allow_delete && del_dist(rng) == 0) ? 0.0 : 0.25 * static_cast<double>(qty_dist(rng));
+        out.push_back(PriceLevel{price, qty});
+    }
+    return out;
+}
+
+DepthSnapshot random_snapshot(std::mt19937_64& rng, std::uint64_t last_id) {
+    DepthSnapshot snap;
+    snap.last_update_id = last_id;
+    snap.bids = random_levels(rng, 100.0, false);
+    snap.asks = random_levels(rng, 108.0, false);
+    return snap;
+}
+
+TEST(OrderBookSyncPropertyTest, SpotOracleRandomizedStreamsAndFailures) {
+    std::mt19937_64 rng(0x0B57050520260001ULL);
+    std::uniform_int_distribution<int> action_dist(0, 99);
+    std::uniform_int_distribution<std::uint64_t> span_dist(0, 5);
+    std::uniform_int_distribution<std::uint64_t> gap_dist(2, 6);
+    std::uniform_int_distribution<int> snap_mode_dist(0, 4);
+
+    int applied_snapshots = 0;
+    int applied_live = 0;
+    int ignored_stale = 0;
+    int ignored_wrong_sym = 0;
+    int invalid_state = 0;
+    int invalid_snapshot = 0;
+    int snapshot_too_old = 0;
+    int snapshot_ahead = 0;
+    int seq_gaps = 0;
+    int invalid_events = 0;
+
+    for (int ep = 0; ep < 60; ++ep) {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
+        ReferenceSyncOracle oracle("BTCUSDT", MarketType::Spot);
+
+        std::uint64_t stream_id = 1000u + static_cast<std::uint64_t>(ep) * 500u;
+        std::vector<DepthEvent> sent_history;
+
+        for (int step = 0; step < 50; ++step) {
+            const std::string ctx = "spot ep=" + std::to_string(ep) + " step=" + std::to_string(step);
+            const int roll = action_dist(rng);
+
+            if (oracle.state() == SyncState::RecoveryRequired && roll < 35) {
+                sync.reset();
+                oracle.reset();
+                sent_history.clear();
+                oracle.verify(sync, book, ctx + " reset");
+                continue;
+            }
+
+            if (roll < 42) {
+                // Valid contiguous or overlapping next Spot event.
+                const bool overlap = (!sent_history.empty() && (rng() % 4 == 0));
+                const std::uint64_t first = overlap ? stream_id : (stream_id + 1);
+                const std::uint64_t final = first + span_dist(rng);
+                auto ev = event("BTCUSDT", first, final, random_levels(rng, 100.0, true),
+                                random_levels(rng, 108.0, true));
+                const auto actual_res = sync.process_depth_event(ev);
+                const auto expected_res = oracle.process_depth_event(ev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::Applied) ++applied_live;
+                if (expected_res == SyncResult::Buffered || expected_res == SyncResult::Applied) {
+                    sent_history.push_back(ev);
+                    stream_id = final;
+                }
+            } else if (roll < 52 && !sent_history.empty()) {
+                // Duplicate or older stale event.
+                const auto& prev = sent_history[rng() % sent_history.size()];
+                const auto actual_res = sync.process_depth_event(prev);
+                const auto expected_res = oracle.process_depth_event(prev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::IgnoredStale) ++ignored_stale;
+            } else if (roll < 58) {
+                // Wrong-symbol event.
+                auto ev = event("ETHUSDT", stream_id + 1, stream_id + 2, {{2000.0, 1.0}});
+                const auto actual_res = sync.process_depth_event(ev);
+                const auto expected_res = oracle.process_depth_event(ev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::IgnoredWrongSymbol) ++ignored_wrong_sym;
+            } else if (roll < 66) {
+                // Dropped packet -> Spot gap (U >= stream_id + 2).
+                const std::uint64_t first = stream_id + gap_dist(rng);
+                const std::uint64_t final = first + span_dist(rng);
+                auto ev = event("BTCUSDT", first, final, random_levels(rng, 100.0, true),
+                                random_levels(rng, 108.0, true));
+                const auto actual_res = sync.process_depth_event(ev);
+                const auto expected_res = oracle.process_depth_event(ev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::RecoveryRequired &&
+                    sync.recovery_reason() == RecoveryReason::SequenceGap) {
+                    ++seq_gaps;
+                }
+                if (expected_res == SyncResult::Buffered) {
+                    sent_history.push_back(ev);
+                    stream_id = final;
+                }
+            } else if (roll < 72) {
+                // Invalid matching-symbol event (reversed range, wrong type, or invalid level).
+                auto ev = event("BTCUSDT", stream_id + 1, stream_id + 2);
+                const int kind = static_cast<int>(rng() % 3);
+                if (kind == 0) {
+                    ev.first_update_id = stream_id + 5;
+                    ev.final_update_id = stream_id + 2;
+                } else if (kind == 1) {
+                    ev.event_type = "aggTrade";
+                } else {
+                    ev.bids.push_back(PriceLevel{100.0, -0.5});
+                }
+                const auto actual_res = sync.process_depth_event(ev);
+                const auto expected_res = oracle.process_depth_event(ev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::RecoveryRequired &&
+                    sync.recovery_reason() == RecoveryReason::InvalidEvent) {
+                    ++invalid_events;
+                }
+            } else if (roll < 95) {
+                // Apply snapshot targeting different boundary regimes.
+                std::uint64_t snap_id = stream_id;
+                const int sm = snap_mode_dist(rng);
+                if (sent_history.empty() || sm == 0) {
+                    snap_id = stream_id + 5; // Ahead of buffer
+                } else if (sm == 1) {
+                    // Too old (U > L + 1)
+                    const auto first_u = sent_history.front().first_update_id;
+                    snap_id = (first_u >= 2) ? (first_u - 2) : 0;
+                } else if (sm == 2) {
+                    // Idle-connect boundary U == L + 1
+                    const auto first_u = sent_history.front().first_update_id;
+                    snap_id = (first_u >= 1) ? (first_u - 1) : 0;
+                } else if (sm == 3) {
+                    // Overlap inside earliest buffered event
+                    snap_id = sent_history.front().first_update_id;
+                } else {
+                    // Invalid snapshot levels
+                    auto bad_snap = random_snapshot(rng, stream_id);
+                    bad_snap.asks.push_back(
+                        PriceLevel{std::numeric_limits<double>::quiet_NaN(), 1.0});
+                    const auto actual_res = sync.apply_snapshot(bad_snap);
+                    const auto expected_res = oracle.apply_snapshot(bad_snap);
+                    EXPECT_EQ(actual_res, expected_res) << ctx;
+                    if (expected_res == SyncResult::InvalidSnapshot) ++invalid_snapshot;
+                    if (expected_res == SyncResult::InvalidState) ++invalid_state;
+                    oracle.verify(sync, book, ctx);
+                    continue;
+                }
+
+                auto snap = random_snapshot(rng, snap_id);
+                const auto actual_res = sync.apply_snapshot(snap);
+                const auto expected_res = oracle.apply_snapshot(snap);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::Applied) ++applied_snapshots;
+                if (expected_res == SyncResult::InvalidState) ++invalid_state;
+                if (expected_res == SyncResult::SnapshotTooOld) ++snapshot_too_old;
+                if (expected_res == SyncResult::SnapshotAheadOfBuffer) ++snapshot_ahead;
+                if (expected_res == SyncResult::RecoveryRequired &&
+                    sync.recovery_reason() == RecoveryReason::SequenceGap) {
+                    ++seq_gaps;
+                }
+            } else {
+                sync.reset();
+                oracle.reset();
+                sent_history.clear();
+            }
+
+            oracle.verify(sync, book, ctx);
+        }
+    }
+
+    EXPECT_GT(applied_snapshots, 0);
+    EXPECT_GT(applied_live, 0);
+    EXPECT_GT(ignored_stale, 0);
+    EXPECT_GT(ignored_wrong_sym, 0);
+    EXPECT_GT(invalid_state, 0);
+    EXPECT_GT(invalid_snapshot, 0);
+    EXPECT_GT(snapshot_too_old, 0);
+    EXPECT_GT(snapshot_ahead, 0);
+    EXPECT_GT(seq_gaps, 0);
+    EXPECT_GT(invalid_events, 0);
+}
+
+TEST(OrderBookSyncPropertyTest, FuturesOracleRandomizedStreamsAndFailures) {
+    std::mt19937_64 rng(0x0B57050520260002ULL);
+    std::uniform_int_distribution<int> action_dist(0, 99);
+    std::uniform_int_distribution<std::uint64_t> jump_dist(1, 20);
+    std::uniform_int_distribution<std::uint64_t> span_dist(0, 8);
+    std::uniform_int_distribution<int> snap_mode_dist(0, 4);
+
+    int applied_snapshots = 0;
+    int applied_live = 0;
+    int ignored_stale = 0;
+    int ignored_wrong_sym = 0;
+    int invalid_state = 0;
+    int invalid_snapshot = 0;
+    int snapshot_too_old = 0;
+    int snapshot_ahead = 0;
+    int pu_mismatches = 0;
+    int missing_pu = 0;
+    int invalid_events = 0;
+
+    for (int ep = 0; ep < 60; ++ep) {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::UsdMFutures, book);
+        ReferenceSyncOracle oracle("BTCUSDT", MarketType::UsdMFutures);
+
+        std::uint64_t prev_u = 1000u + static_cast<std::uint64_t>(ep) * 2000u;
+        std::vector<DepthEvent> sent_history;
+
+        for (int step = 0; step < 50; ++step) {
+            const std::string ctx =
+                "futures ep=" + std::to_string(ep) + " step=" + std::to_string(step);
+            const int roll = action_dist(rng);
+
+            if (oracle.state() == SyncState::RecoveryRequired && roll < 35) {
+                sync.reset();
+                oracle.reset();
+                sent_history.clear();
+                oracle.verify(sync, book, ctx + " reset");
+                continue;
+            }
+
+            if (roll < 44) {
+                // Valid non-contiguous Futures event chained via pu == prev_u.
+                const std::uint64_t first = prev_u + jump_dist(rng);
+                const std::uint64_t final = first + span_dist(rng);
+                auto ev = event("BTCUSDT", first, final, random_levels(rng, 100.0, true),
+                                random_levels(rng, 108.0, true), prev_u);
+                const auto actual_res = sync.process_depth_event(ev);
+                const auto expected_res = oracle.process_depth_event(ev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::Applied) ++applied_live;
+                if (expected_res == SyncResult::Buffered || expected_res == SyncResult::Applied) {
+                    sent_history.push_back(ev);
+                    prev_u = final;
+                }
+            } else if (roll < 52 && !sent_history.empty()) {
+                // Duplicate or older stale Futures event (with valid pu < U).
+                const auto& prev = sent_history[rng() % sent_history.size()];
+                const auto actual_res = sync.process_depth_event(prev);
+                const auto expected_res = oracle.process_depth_event(prev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::IgnoredStale) ++ignored_stale;
+            } else if (roll < 57) {
+                // Wrong-symbol event.
+                auto ev = event("ETHUSDT", prev_u + 1, prev_u + 2, {{2000.0, 1.0}}, {}, prev_u);
+                const auto actual_res = sync.process_depth_event(ev);
+                const auto expected_res = oracle.process_depth_event(ev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::IgnoredWrongSymbol) ++ignored_wrong_sym;
+            } else if (roll < 64) {
+                // Dropped packet / pu mismatch (still valid pu < U <= u).
+                const std::uint64_t first = prev_u + 5 + jump_dist(rng);
+                const std::uint64_t final = first + span_dist(rng);
+                const std::uint64_t bad_pu = (rng() % 2 == 0) ? (prev_u - 1) : (prev_u + 1);
+                auto ev = event("BTCUSDT", first, final, random_levels(rng, 100.0, true),
+                                random_levels(rng, 108.0, true), bad_pu);
+                const auto actual_res = sync.process_depth_event(ev);
+                const auto expected_res = oracle.process_depth_event(ev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::RecoveryRequired &&
+                    sync.recovery_reason() == RecoveryReason::PreviousUpdateIdMismatch) {
+                    ++pu_mismatches;
+                }
+                if (expected_res == SyncResult::Buffered) {
+                    sent_history.push_back(ev);
+                    prev_u = final;
+                }
+            } else if (roll < 69) {
+                // Missing pu.
+                const std::uint64_t first = prev_u + 1;
+                const std::uint64_t final = first + span_dist(rng);
+                auto ev = event("BTCUSDT", first, final);
+                const auto actual_res = sync.process_depth_event(ev);
+                const auto expected_res = oracle.process_depth_event(ev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::RecoveryRequired &&
+                    sync.recovery_reason() == RecoveryReason::MissingPreviousUpdateId) {
+                    ++missing_pu;
+                }
+            } else if (roll < 74) {
+                // Invalid event (pu >= U or U > u or negative qty).
+                const std::uint64_t first = prev_u + 2;
+                const std::uint64_t final = first + 2;
+                auto ev = event("BTCUSDT", first, final, {}, {}, prev_u);
+                const int kind = static_cast<int>(rng() % 3);
+                if (kind == 0) {
+                    ev.pu_update_id = first; // pu == U violates pu < U
+                } else if (kind == 1) {
+                    ev.pu_update_id = first + 1; // pu > U violates pu < U
+                } else {
+                    ev.asks.push_back(PriceLevel{-10.0, 1.0});
+                }
+                const auto actual_res = sync.process_depth_event(ev);
+                const auto expected_res = oracle.process_depth_event(ev);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::RecoveryRequired &&
+                    sync.recovery_reason() == RecoveryReason::InvalidEvent) {
+                    ++invalid_events;
+                }
+            } else if (roll < 95) {
+                // Apply snapshot targeting strict Futures boundaries.
+                std::uint64_t snap_id = prev_u;
+                const int sm = snap_mode_dist(rng);
+                if (sent_history.empty() || sm == 0) {
+                    snap_id = prev_u + 5; // Ahead of buffer (u < L)
+                } else if (sm == 1) {
+                    // SnapshotTooOld including U == L + 1
+                    const auto first_u = sent_history.front().first_update_id;
+                    snap_id = first_u - 1;
+                } else if (sm == 2) {
+                    // Exact upper bridge U <= L == u
+                    snap_id = sent_history.front().final_update_id;
+                } else if (sm == 3) {
+                    // Strict lower bridge U == L <= u
+                    snap_id = sent_history.front().first_update_id;
+                } else {
+                    auto bad_snap = random_snapshot(rng, prev_u);
+                    bad_snap.bids.push_back(PriceLevel{100.0, -1.0});
+                    const auto actual_res = sync.apply_snapshot(bad_snap);
+                    const auto expected_res = oracle.apply_snapshot(bad_snap);
+                    EXPECT_EQ(actual_res, expected_res) << ctx;
+                    if (expected_res == SyncResult::InvalidSnapshot) ++invalid_snapshot;
+                    if (expected_res == SyncResult::InvalidState) ++invalid_state;
+                    oracle.verify(sync, book, ctx);
+                    continue;
+                }
+
+                auto snap = random_snapshot(rng, snap_id);
+                const auto actual_res = sync.apply_snapshot(snap);
+                const auto expected_res = oracle.apply_snapshot(snap);
+                EXPECT_EQ(actual_res, expected_res) << ctx;
+                if (expected_res == SyncResult::Applied) ++applied_snapshots;
+                if (expected_res == SyncResult::InvalidState) ++invalid_state;
+                if (expected_res == SyncResult::SnapshotTooOld) ++snapshot_too_old;
+                if (expected_res == SyncResult::SnapshotAheadOfBuffer) ++snapshot_ahead;
+                if (expected_res == SyncResult::RecoveryRequired &&
+                    sync.recovery_reason() == RecoveryReason::PreviousUpdateIdMismatch) {
+                    ++pu_mismatches;
+                }
+            } else {
+                sync.reset();
+                oracle.reset();
+                sent_history.clear();
+            }
+
+            oracle.verify(sync, book, ctx);
+        }
+    }
+
+    EXPECT_GT(applied_snapshots, 0);
+    EXPECT_GT(applied_live, 0);
+    EXPECT_GT(ignored_stale, 0);
+    EXPECT_GT(ignored_wrong_sym, 0);
+    EXPECT_GT(invalid_state, 0);
+    EXPECT_GT(invalid_snapshot, 0);
+    EXPECT_GT(snapshot_too_old, 0);
+    EXPECT_GT(snapshot_ahead, 0);
+    EXPECT_GT(pu_mismatches, 0);
+    EXPECT_GT(missing_pu, 0);
+    EXPECT_GT(invalid_events, 0);
+}
+
+// ---------------------------------------------------------------------
+// Concurrency Stress Coverage (MD-05 Task 5)
+// ---------------------------------------------------------------------
+
+TEST(OrderBookSyncConcurrencyTest, ConcurrentReadersAndDiagnosticsDuringTransitions) {
+    for (const auto market : {MarketType::Spot, MarketType::UsdMFutures}) {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", market, book);
+
+        std::atomic<bool> stop{false};
+        std::atomic<std::uint64_t> reader_iterations{0};
+        std::atomic<bool> invariant_violation{false};
+
+        constexpr int kReaderThreads = 4;
+        std::vector<std::thread> readers;
+        readers.reserve(kReaderThreads);
+        for (int t = 0; t < kReaderThreads; ++t) {
+            readers.emplace_back([&]() {
+                while (!stop.load(std::memory_order_acquire)) {
+                    const auto st = sync.state();
+                    const bool in_sync = sync.is_in_sync();
+                    const auto last_id = sync.last_applied_update_id();
+                    const auto reason = sync.recovery_reason();
+                    (void)in_sync;
+                    (void)last_id;
+
+                    const bool valid_state =
+                        (st == SyncState::Buffering || st == SyncState::InSync ||
+                         st == SyncState::RecoveryRequired);
+                    const bool valid_reason =
+                        (reason == RecoveryReason::None ||
+                         reason == RecoveryReason::InvalidEvent ||
+                         reason == RecoveryReason::BufferOverflow ||
+                         reason == RecoveryReason::SequenceGap ||
+                         reason == RecoveryReason::MissingPreviousUpdateId ||
+                         reason == RecoveryReason::PreviousUpdateIdMismatch);
+                    if (!valid_state || !valid_reason) {
+                        invariant_violation.store(true, std::memory_order_relaxed);
+                    }
+
+                    const auto bids = book.get_bids(5);
+                    const auto asks = book.get_asks(5);
+                    for (std::size_t i = 0; i < bids.size(); ++i) {
+                        if (!std::isfinite(bids[i].price) || bids[i].price <= 0.0 ||
+                            !std::isfinite(bids[i].quantity) || bids[i].quantity <= 0.0 ||
+                            (i > 0 && bids[i - 1].price <= bids[i].price)) {
+                            invariant_violation.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                    for (std::size_t i = 0; i < asks.size(); ++i) {
+                        if (!std::isfinite(asks[i].price) || asks[i].price <= 0.0 ||
+                            !std::isfinite(asks[i].quantity) || asks[i].quantity <= 0.0 ||
+                            (i > 0 && asks[i - 1].price >= asks[i].price)) {
+                            invariant_violation.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                    (void)book.get_best_bid();
+                    (void)book.get_best_ask();
+                    (void)book.get_spread();
+                    (void)book.get_mid_price();
+                    (void)book.get_imbalance(5);
+                    (void)book.bid_level_count();
+                    (void)book.ask_level_count();
+
+                    reader_iterations.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        constexpr int kCycles = 80;
+        for (int c = 0; c < kCycles; ++c) {
+            const std::uint64_t base = 1000u + static_cast<std::uint64_t>(c) * 100u;
+            const auto pu0 =
+                (market == MarketType::UsdMFutures) ? std::optional<std::uint64_t>{base - 1} : std::nullopt;
+            const auto pu1 =
+                (market == MarketType::UsdMFutures) ? std::optional<std::uint64_t>{base + 2} : std::nullopt;
+            const auto pu2 =
+                (market == MarketType::UsdMFutures) ? std::optional<std::uint64_t>{base + 4} : std::nullopt;
+
+            ASSERT_EQ(sync.apply_snapshot(snapshot(base)), SyncResult::SnapshotAheadOfBuffer);
+            ASSERT_EQ(sync.process_depth_event(
+                          event("BTCUSDT", base, base + 2, {{101.0, 2.0}}, {}, pu0)),
+                      SyncResult::Buffered);
+            ASSERT_EQ(sync.apply_snapshot(snapshot(base - 2)), SyncResult::SnapshotTooOld);
+            ASSERT_EQ(sync.apply_snapshot(snapshot(base)), SyncResult::Applied);
+            ASSERT_EQ(sync.apply_snapshot(snapshot(base + 1)), SyncResult::InvalidState);
+
+            ASSERT_EQ(sync.process_depth_event(
+                          event("BTCUSDT", base + 3, base + 4, {{101.5, 3.0}}, {{102.0, 1.5}}, pu1)),
+                      SyncResult::Applied);
+            ASSERT_EQ(sync.process_depth_event(
+                          event("BTCUSDT", base + 5, base + 6, {{101.0, 0.0}}, {}, pu2)),
+                      SyncResult::Applied);
+
+            if (c + 1 < kCycles) {
+                // Trigger RecoveryRequired, verify latched ops, then reset for next cycle.
+                if (market == MarketType::Spot) {
+                    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", base + 10, base + 11)),
+                              SyncResult::RecoveryRequired);
+                } else {
+                    ASSERT_EQ(sync.process_depth_event(
+                                  event("BTCUSDT", base + 10, base + 11, {}, {}, base + 5)),
+                              SyncResult::RecoveryRequired);
+                }
+                ASSERT_EQ(sync.apply_snapshot(snapshot(base + 10)), SyncResult::InvalidState);
+                sync.reset();
+            }
+        }
+
+        stop.store(true, std::memory_order_release);
+        for (auto& reader : readers) {
+            reader.join();
+        }
+
+        EXPECT_FALSE(invariant_violation.load(std::memory_order_acquire));
+        EXPECT_GT(reader_iterations.load(std::memory_order_acquire), 0u);
+
+        const std::uint64_t final_base = 1000u + static_cast<std::uint64_t>(kCycles - 1) * 100u;
+        EXPECT_EQ(sync.state(), SyncState::InSync);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::None);
+        EXPECT_EQ(sync.last_applied_update_id(), final_base + 6);
+        EXPECT_EQ(*book.get_best_bid(), (PriceLevel{101.5, 3.0}));
+        EXPECT_EQ(*book.get_best_ask(), (PriceLevel{102.0, 1.5}));
     }
 }
 

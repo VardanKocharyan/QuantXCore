@@ -52,16 +52,56 @@ enum class SyncResult {
 };
 
 /**
- * @brief Manages strict order-book state synchronization following the official Binance L2 specification.
+ * @brief Manages strict L2 order-book synchronization following the official Binance specification.
  *
- * Binance Order Book Sync Protocol:
- * 1. Buffer incoming WebSocket depth update events.
- * 2. Apply a full REST snapshot (containing last_update_id).
- * Spot and USDⓈ-M Futures use separate snapshot bridge and continuity rules.
- * While this instance is responsible for synchronization, it must be the
- * target book's only writer; concurrent readers are allowed. Callers must not
- * invoke update_level(), clear(), or apply_delta() independently during this
- * lifetime, including snapshot application and recovery.
+ * Typed boundary:
+ * - Consumes pre-parsed `DepthEvent` deltas and `DepthSnapshot` snapshots only; raw JSON
+ *   parsing belongs in `BinanceEventParser`.
+ *
+ * Three-state machine and invariants:
+ * - `SyncState::Buffering` (initial state and post-`reset()`):
+ *   - Target `OrderBook` is empty, `last_applied_update_id() == 0`,
+ *     `recovery_reason() == RecoveryReason::None`.
+ *   - Up to `kMaxBufferSize` matching-symbol depth events are buffered; exceeding capacity
+ *     latches `RecoveryRequired(RecoveryReason::BufferOverflow)`.
+ * - `SyncState::InSync` (entered only when `apply_snapshot()` succeeds from `Buffering`):
+ *   - Internal event buffer is empty, `recovery_reason() == RecoveryReason::None`,
+ *     `last_applied_update_id()` equals the latest committed update ID, and the target
+ *     `OrderBook` reflects the synchronized state.
+ *   - Calling `apply_snapshot()` in `InSync` returns `SyncResult::InvalidState` without
+ *     mutating state or the book.
+ * - `SyncState::RecoveryRequired` (latched on fatal validation, overflow, or continuity failure):
+ *   - Target `OrderBook` and buffer are cleared, `last_applied_update_id() == 0`, and
+ *     `recovery_reason()` retains the original triggering `RecoveryReason`.
+ *   - Matching-symbol `process_depth_event()` calls return `SyncResult::RecoveryRequired`
+ *     without buffering or overwriting `recovery_reason()`; wrong-symbol events return
+ *     `SyncResult::IgnoredWrongSymbol`; `apply_snapshot()` returns `SyncResult::InvalidState`.
+ *   - Only an explicit `reset()` call transitions out of `RecoveryRequired` back to `Buffering`.
+ *
+ * Market-specific sequencing rules:
+ * - Binance Spot (`config::MarketType::Spot`):
+ *   - Snapshot bootstrap: drop buffered events with `u <= L`; the first surviving event must
+ *     satisfy `U <= L + 1` and `u >= L + 1` (including the `U == L + 1` idle-connect boundary).
+ *     Returns `SnapshotTooOld` if `U > L + 1`, or `SnapshotAheadOfBuffer` if the buffer is
+ *     empty or all buffered events have `u <= L`.
+ *   - Replay & live updates: ignore stale/duplicate events with `u <= last_id`; detect gaps
+ *     where `U > last_id + 1` (overflow-safe) -> `RecoveryRequired(RecoveryReason::SequenceGap)`.
+ * - Binance USDⓈ-M Futures (`config::MarketType::UsdMFutures`):
+ *   - Every Futures depth event must provide `pu` (`MissingPreviousUpdateId` if absent) and
+ *     satisfy `pu < U <= u` (`InvalidEvent` if violated), in both `Buffering` and `InSync`.
+ *   - Snapshot bootstrap: drop buffered events with `u < L`; the first surviving event must
+ *     satisfy `U <= L <= u` (strict: `U == L + 1` returns `SnapshotTooOld`). If `u == L`,
+ *     the bridge delta is not re-applied because the snapshot already includes update `L`.
+ *   - Replay (post-bridge) & live updates: ignore stale/duplicate events with `u <= last_id`;
+ *     enforce `pu == previous u` (`PreviousUpdateIdMismatch` on mismatch), supporting
+ *     non-contiguous `U/u` update IDs.
+ *
+ * Atomicity and thread safety:
+ * - `apply_snapshot()` validates the entire replay sequence before publishing atomically via
+ *   `OrderBook::replace_and_replay()`; failures publish nothing to the target book.
+ * - While this instance manages `target_book`, it must be the book's sole logical writer;
+ *   callers must not call mutators on `target_book` independently. Concurrent readers of
+ *   `target_book` and of `OrderBookSync` diagnostic getters are thread-safe.
  */
 class OrderBookSync {
 public:
