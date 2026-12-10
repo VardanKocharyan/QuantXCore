@@ -30,14 +30,25 @@ enum class SyncState {
     RecoveryRequired
 };
 
+enum class RecoveryReason {
+    None,
+    InvalidEvent,
+    BufferOverflow,
+    SequenceGap,
+    MissingPreviousUpdateId,
+    PreviousUpdateIdMismatch
+};
+
 enum class SyncResult {
     Buffered,
     Applied,
     IgnoredStale,
     IgnoredWrongSymbol,
-    SnapshotNotBridged,
-    RecoveryRequired,
-    InvalidSnapshot
+    InvalidState,
+    InvalidSnapshot,
+    SnapshotTooOld,
+    SnapshotAheadOfBuffer,
+    RecoveryRequired
 };
 
 /**
@@ -74,17 +85,19 @@ public:
     /// Applies a newly fetched REST snapshot to the internal state and syncs the book.
     SyncResult apply_snapshot(const DepthSnapshot& snapshot);
 
-    /// Triggers a reset of sync state, clearing the target book and buffer.
+    /// Triggers a reset of sync state, clearing the target book, buffer, and recovery reason.
+    /// This is the only operation that transitions out of RecoveryRequired back to Buffering.
     void reset();
 
     [[nodiscard]] SyncState state() const noexcept;
     [[nodiscard]] bool is_in_sync() const noexcept;
     [[nodiscard]] std::uint64_t last_applied_update_id() const noexcept;
+    [[nodiscard]] RecoveryReason recovery_reason() const noexcept;
 
 private:
     [[nodiscard]] bool valid_levels(const std::vector<PriceLevel>& bids,
                                     const std::vector<PriceLevel>& asks) const noexcept;
-    [[nodiscard]] SyncResult require_recovery();
+    [[nodiscard]] SyncResult require_recovery(RecoveryReason reason);
 
     std::string symbol_;
     config::MarketType market_;
@@ -92,6 +105,7 @@ private:
 
     mutable std::mutex sync_mutex_;
     SyncState state_{SyncState::Buffering};
+    RecoveryReason recovery_reason_{RecoveryReason::None};
     std::uint64_t last_applied_update_id_{0};
 
     std::deque<DepthEvent> buffer_;
