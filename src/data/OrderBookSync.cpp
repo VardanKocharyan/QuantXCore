@@ -43,6 +43,14 @@ bool valid_price_levels(const std::vector<PriceLevel>& levels) noexcept {
     return true;
 }
 
+[[nodiscard]] constexpr bool spot_has_gap(std::uint64_t expected_prev_id,
+                                          std::uint64_t first_update_id) noexcept {
+    // True iff first_update_id > expected_prev_id + 1, without uint64_t wraparound.
+    return expected_prev_id == std::numeric_limits<std::uint64_t>::max()
+               ? true
+               : first_update_id > expected_prev_id + 1;
+}
+
 OrderBookDelta to_delta(const DepthEvent& event) {
     return OrderBookDelta{event.bids, event.asks};
 }
@@ -106,8 +114,7 @@ SyncResult OrderBookSync::process_depth_event(const DepthEvent& event) {
     }
 
     if (market_ == config::MarketType::Spot) {
-        if (last_applied_update_id_ == std::numeric_limits<std::uint64_t>::max() ||
-            event.first_update_id > last_applied_update_id_ + 1) {
+        if (spot_has_gap(last_applied_update_id_, event.first_update_id)) {
             return require_recovery(RecoveryReason::SequenceGap);
         }
     } else {
@@ -139,10 +146,9 @@ SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
         const auto& event = buffer_[i];
         if (market_ == config::MarketType::Spot) {
             if (event.final_update_id <= snapshot.last_update_id) continue;
-            // Spot bootstrap requires the first non-stale event to overlap
-            // the snapshot update ID itself: U <= L < u. This is distinct
-            // from live continuity, where a gap is U > last_applied_id + 1.
-            if (event.first_update_id > snapshot.last_update_id) {
+            // Spot bootstrap requires the first non-stale event (u > L, i.e., u >= L + 1)
+            // to satisfy U <= L + 1, including the U == L + 1 idle-connect boundary.
+            if (spot_has_gap(snapshot.last_update_id, event.first_update_id)) {
                 return SyncResult::SnapshotTooOld;
             }
         } else {
@@ -173,8 +179,7 @@ SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
 
         if (event.final_update_id <= validated_id) continue;
         if (market_ == config::MarketType::Spot) {
-            if (validated_id == std::numeric_limits<std::uint64_t>::max() ||
-                event.first_update_id > validated_id + 1) {
+            if (spot_has_gap(validated_id, event.first_update_id)) {
                 return require_recovery(RecoveryReason::SequenceGap);
             }
         } else if (i != bridge_index) {

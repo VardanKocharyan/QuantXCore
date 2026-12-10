@@ -111,10 +111,13 @@ TEST(OrderBookSyncTest, SpotSnapshotBridgeUsesSnapshotIdBoundary) {
     };
     const std::vector<BridgeCase> cases{
         {100, 100, SyncResult::SnapshotAheadOfBuffer}, // stale: u == L
-        {100, 101, SyncResult::Applied},               // U == L, L < u
-        {101, 101, SyncResult::SnapshotTooOld},        // U == L + 1
+        {100, 101, SyncResult::Applied},               // U == L, u == L + 1
+        {101, 101, SyncResult::Applied},               // U == L + 1, u == L + 1 (idle-connect)
+        {101, 105, SyncResult::Applied},               // U == L + 1, u > L + 1 (idle-connect)
+        {102, 102, SyncResult::SnapshotTooOld},        // U == L + 2 > L + 1
+        {102, 105, SyncResult::SnapshotTooOld},        // U == L + 2 > L + 1
         {99, 100, SyncResult::SnapshotAheadOfBuffer},  // stale: u == L
-        {99, 101, SyncResult::Applied}                 // overlap contains L
+        {99, 101, SyncResult::Applied}                 // overlap contains L and L + 1
     };
 
     for (const auto& test_case : cases) {
@@ -140,11 +143,13 @@ TEST(OrderBookSyncTest, SpotSnapshotBridgeUsesSnapshotIdBoundary) {
     }
 }
 
-TEST(OrderBookSyncTest, SpotRejectedLPlusOneBridgeRetainsBufferedEvents) {
+TEST(OrderBookSyncTest, SpotRejectedLPlusTwoBridgeRetainsBufferedEvents) {
     OrderBook book;
     OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
-    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 101, 101)), SyncResult::Buffered);
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 102, 102, {{111.0, 4.0}})),
+              SyncResult::Buffered);
 
+    // With L=100, U=102 > L+1=101 so the snapshot is too old and buffer is retained.
     EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::SnapshotTooOld);
     EXPECT_EQ(sync.state(), SyncState::Buffering);
     EXPECT_FALSE(sync.is_in_sync());
@@ -152,22 +157,20 @@ TEST(OrderBookSyncTest, SpotRejectedLPlusOneBridgeRetainsBufferedEvents) {
     EXPECT_EQ(book.ask_level_count(), 0u);
     EXPECT_FALSE(book.get_best_bid().has_value());
 
-    // With L=100, the original [101,101] event is encountered first and still
-    // prevents the later event from bridging. With L=101 it is stale, allowing
-    // the following [100,102] event to bridge.
-    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 100, 102, {{111.0, 4.0}})),
+    // Appending a subsequent contiguous event [103,104] still leaves [102,102]
+    // as the first non-stale event, so L=100 continues to return SnapshotTooOld.
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 103, 104, {{112.0, 5.0}})),
               SyncResult::Buffered);
     EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::SnapshotTooOld);
     EXPECT_EQ(sync.state(), SyncState::Buffering);
-    EXPECT_FALSE(sync.is_in_sync());
     EXPECT_EQ(book.bid_level_count(), 0u);
-    EXPECT_EQ(book.ask_level_count(), 0u);
-    EXPECT_FALSE(book.get_best_bid().has_value());
 
+    // With L=101, the retained [102,102] bridges at the U == L + 1 boundary and
+    // replays [103,104] contiguously.
     EXPECT_EQ(sync.apply_snapshot(snapshot(101)), SyncResult::Applied);
     EXPECT_EQ(sync.state(), SyncState::InSync);
-    EXPECT_EQ(sync.last_applied_update_id(), 102u);
-    EXPECT_EQ(book.get_best_bid()->price, 111.0);
+    EXPECT_EQ(sync.last_applied_update_id(), 104u);
+    EXPECT_EQ(*book.get_best_bid(), (PriceLevel{112.0, 5.0}));
 }
 
 TEST(OrderBookSyncTest, SpotMaximumSnapshotIdDoesNotWrapBridgeArithmetic) {
@@ -973,6 +976,164 @@ TEST(OrderBookSyncTest, ResetRestoresCleanBufferingFromAllStates) {
         EXPECT_EQ(sync.recovery_reason(), RecoveryReason::None);
         EXPECT_EQ(sync.last_applied_update_id(), 301u);
     }
+}
+
+// ---------------------------------------------------------------------
+// Spot snapshot bootstrap and live sequencing (MD-05 Task 3)
+// ---------------------------------------------------------------------
+
+TEST(OrderBookSyncTest, SpotReplayHandlesStaleDuplicatesSingleUpdatesAndPacketBoundaries) {
+    OrderBook book;
+    OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
+
+    // Stale events before snapshot L=100 (must be skipped, not applied).
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 90, 95, {{50.0, 9.0}})),
+              SyncResult::Buffered);
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 96, 100, {{55.0, 9.0}})),
+              SyncResult::Buffered);
+
+    // Idle-connect single-update bridge at U == u == L + 1 = 101.
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 101, 101, {{101.0, 3.0}})),
+              SyncResult::Buffered);
+    // Exact duplicate of 101 (must be ignored, not overwriting 101.0 -> 99.0).
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 101, 101, {{101.0, 99.0}})),
+              SyncResult::Buffered);
+    // Contiguous packet boundary U == prev + 1 = 102..104, deleting snapshot ask 102.0.
+    ASSERT_EQ(sync.process_depth_event(
+                  event("BTCUSDT", 102, 104, {}, {{102.0, 0.0}, {103.0, 4.0}})),
+              SyncResult::Buffered);
+    // Older stale event arriving after 104 (must be ignored).
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 102, 103, {{101.0, 88.0}})),
+              SyncResult::Buffered);
+    // Overlapping newer packet 103..106.
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 103, 106, {{101.5, 2.0}})),
+              SyncResult::Buffered);
+
+    EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::Applied);
+    EXPECT_EQ(sync.state(), SyncState::InSync);
+    EXPECT_EQ(sync.recovery_reason(), RecoveryReason::None);
+    EXPECT_EQ(sync.last_applied_update_id(), 106u);
+
+    // Stale levels 50.0 / 55.0 were never applied; duplicates did not overwrite 101.0.
+    const auto bids = book.get_bids(10);
+    ASSERT_EQ(bids.size(), 3u);
+    EXPECT_EQ(bids[0], (PriceLevel{101.5, 2.0}));
+    EXPECT_EQ(bids[1], (PriceLevel{101.0, 3.0}));
+    EXPECT_EQ(bids[2], (PriceLevel{100.0, 1.0}));
+
+    const auto asks = book.get_asks(10);
+    ASSERT_EQ(asks.size(), 1u);
+    EXPECT_EQ(asks[0], (PriceLevel{103.0, 4.0}));
+}
+
+TEST(OrderBookSyncTest, SpotLiveSequencingHandlesDuplicatesSingleUpdatesOverlapAndGaps) {
+    OrderBook book;
+    OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
+
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 101, 101, {{100.5, 2.0}})),
+              SyncResult::Buffered);
+    ASSERT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::Applied);
+    ASSERT_EQ(sync.last_applied_update_id(), 101u);
+
+    // Exact duplicate and strictly older live events are ignored without mutating book.
+    EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 101, 101, {{100.5, 99.0}})),
+              SyncResult::IgnoredStale);
+    EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 95, 100, {{100.5, 88.0}})),
+              SyncResult::IgnoredStale);
+    EXPECT_EQ(sync.last_applied_update_id(), 101u);
+    EXPECT_EQ(*book.get_best_bid(), (PriceLevel{100.5, 2.0}));
+
+    // Single-update live packet U == u == last + 1 = 102.
+    EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 102, 102, {{101.0, 5.0}})),
+              SyncResult::Applied);
+    EXPECT_EQ(sync.last_applied_update_id(), 102u);
+    EXPECT_EQ(*book.get_best_bid(), (PriceLevel{101.0, 5.0}));
+
+    // Overlapping live packet U == last (102) .. 105.
+    EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 102, 105, {}, {{102.0, 7.0}})),
+              SyncResult::Applied);
+    EXPECT_EQ(sync.last_applied_update_id(), 105u);
+    EXPECT_EQ(*book.get_best_ask(), (PriceLevel{102.0, 7.0}));
+
+    // Gap U == last + 2 = 107 triggers RecoveryRequired(SequenceGap) and clears book.
+    EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 107, 108, {{101.5, 1.0}})),
+              SyncResult::RecoveryRequired);
+    EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
+    EXPECT_EQ(sync.recovery_reason(), RecoveryReason::SequenceGap);
+    EXPECT_EQ(sync.last_applied_update_id(), 0u);
+    EXPECT_EQ(book.bid_level_count(), 0u);
+    EXPECT_EQ(book.ask_level_count(), 0u);
+}
+
+TEST(OrderBookSyncTest, SpotZeroAndUint64MaxArithmeticIsOverflowAndUnderflowSafe) {
+    constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
+
+    // L = 0: [1, 1] bridges cleanly via U == L + 1; [2, 2] is SnapshotTooOld; [0, 0] is ahead.
+    {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 0, 0)), SyncResult::Buffered);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(0)), SyncResult::SnapshotAheadOfBuffer);
+
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 1, 1, {{101.0, 1.0}})),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(0)), SyncResult::Applied);
+        EXPECT_EQ(sync.last_applied_update_id(), 1u);
+    }
+    {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 2, 2)), SyncResult::Buffered);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(0)), SyncResult::SnapshotTooOld);
+    }
+
+    // L = UINT64_MAX - 1: [UINT64_MAX, UINT64_MAX] bridges at U == L + 1 without wraparound.
+    {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", kMax, kMax, {{101.0, 3.0}})),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(kMax - 1)), SyncResult::Applied);
+        EXPECT_EQ(sync.state(), SyncState::InSync);
+        EXPECT_EQ(sync.last_applied_update_id(), kMax);
+        EXPECT_EQ(*book.get_best_bid(), (PriceLevel{101.0, 3.0}));
+
+        // At UINT64_MAX, any further event has u <= kMax and is IgnoredStale without wraparound.
+        EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", kMax, kMax, {{101.0, 9.0}})),
+                  SyncResult::IgnoredStale);
+        EXPECT_EQ(sync.state(), SyncState::InSync);
+        EXPECT_EQ(*book.get_best_bid(), (PriceLevel{101.0, 3.0}));
+    }
+
+    // L = UINT64_MAX - 2: [UINT64_MAX, UINT64_MAX] has U == L + 2 -> SnapshotTooOld.
+    {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", kMax, kMax)), SyncResult::Buffered);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(kMax - 2)), SyncResult::SnapshotTooOld);
+        EXPECT_EQ(sync.state(), SyncState::Buffering);
+    }
+}
+
+TEST(OrderBookSyncTest, SpotReplayValidatesEntireSequenceAtomicallyBeforeCommit) {
+    OrderBook book;
+    OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
+
+    // First two post-bridge events are valid; third introduces a gap (106 > 104 + 1).
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 101, 102, {{101.0, 1.0}})),
+              SyncResult::Buffered);
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 103, 104, {{101.5, 2.0}})),
+              SyncResult::Buffered);
+    ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 106, 107, {{101.8, 3.0}})),
+              SyncResult::Buffered);
+
+    EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::RecoveryRequired);
+    EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
+    EXPECT_EQ(sync.recovery_reason(), RecoveryReason::SequenceGap);
+    EXPECT_EQ(sync.last_applied_update_id(), 0u);
+    // Neither snapshot nor earlier valid replay deltas were published to OrderBook.
+    EXPECT_EQ(book.bid_level_count(), 0u);
+    EXPECT_EQ(book.ask_level_count(), 0u);
 }
 
 } // namespace
