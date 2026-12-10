@@ -54,17 +54,22 @@ enum class SyncResult {
  */
 class OrderBookSync {
 public:
+    /**
+     * @brief Constructs a synchronizer bound to a single symbol, market, and empty book.
+     *
+     * Throws std::invalid_argument without mutating `target_book` if:
+     * - `symbol` is empty or contains whitespace, control, or non-ASCII bytes,
+     * - `market` is not a supported config::MarketType (Spot or UsdMFutures), or
+     * - `target_book` is not initially empty.
+     */
     OrderBookSync(std::string symbol, config::MarketType market, OrderBook& target_book);
     ~OrderBookSync() = default;
 
     OrderBookSync(const OrderBookSync&) = delete;
     OrderBookSync& operator=(const OrderBookSync&) = delete;
 
-    /// Ingests a JSON payload or parsed event originating from Binance WebSocket streamer.
+    /// Ingests a typed depth update event (e.g. parsed by BinanceEventParser).
     SyncResult process_depth_event(const DepthEvent& event);
-
-    /// Ingests raw JSON payload string directly from WebSocket streamer.
-    bool process_json_payload(const std::string& json_str);
 
     /// Applies a newly fetched REST snapshot to the internal state and syncs the book.
     SyncResult apply_snapshot(const DepthSnapshot& snapshot);

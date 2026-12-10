@@ -2,14 +2,36 @@
 
 #include <cmath>
 #include <limits>
-#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace QuantXCore::data {
 
-using json = nlohmann::json;
-
 namespace {
+
+[[nodiscard]] bool is_valid_symbol(std::string_view symbol) noexcept {
+    if (symbol.empty()) {
+        return false;
+    }
+    for (const char c : symbol) {
+        const auto uc = static_cast<unsigned char>(c);
+        // Require printable non-whitespace ASCII (0x21-0x7E); matches BinanceEventParser.
+        if (uc <= 0x20U || uc >= 0x7FU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool is_supported_market(config::MarketType market) noexcept {
+    switch (market) {
+        case config::MarketType::Spot:
+        case config::MarketType::UsdMFutures:
+            return true;
+    }
+    return false;
+}
 
 bool valid_price_levels(const std::vector<PriceLevel>& levels) noexcept {
     for (const auto& level : levels) {
@@ -29,7 +51,18 @@ OrderBookDelta to_delta(const DepthEvent& event) {
 
 OrderBookSync::OrderBookSync(std::string symbol, config::MarketType market,
                              OrderBook& target_book)
-    : symbol_(std::move(symbol)), market_(market), book_(target_book) {}
+    : symbol_(std::move(symbol)), market_(market), book_(target_book) {
+    if (!is_valid_symbol(symbol_)) {
+        throw std::invalid_argument(
+            "OrderBookSync symbol must be non-empty printable ASCII without whitespace");
+    }
+    if (!is_supported_market(market_)) {
+        throw std::invalid_argument("OrderBookSync market type is not supported");
+    }
+    if (book_.bid_level_count() != 0 || book_.ask_level_count() != 0) {
+        throw std::invalid_argument("OrderBookSync requires an initially empty OrderBook");
+    }
+}
 
 bool OrderBookSync::valid_levels(const std::vector<PriceLevel>& bids,
                                  const std::vector<PriceLevel>& asks) const noexcept {
@@ -82,37 +115,6 @@ SyncResult OrderBookSync::process_depth_event(const DepthEvent& event) {
     book_.apply_delta(to_delta(event));
     last_applied_update_id_ = event.final_update_id;
     return SyncResult::Applied;
-}
-
-bool OrderBookSync::process_json_payload(const std::string& json_str) {
-    try {
-        auto j = json::parse(json_str);
-        if (j.contains("data")) j = j.at("data");
-        if (!j.is_object() || !j.contains("e") || j.at("e") != "depthUpdate") {
-            return false;
-        }
-
-        DepthEvent event;
-        event.event_type = j.at("e").get<std::string>();
-        if (j.contains("E")) event.event_time_ms = j.at("E").get<std::int64_t>();
-        event.symbol = j.at("s").get<std::string>();
-        event.first_update_id = j.at("U").get<std::uint64_t>();
-        event.final_update_id = j.at("u").get<std::uint64_t>();
-        if (j.contains("pu")) event.pu_update_id = j.at("pu").get<std::uint64_t>();
-
-        const auto read_side = [](const json& side, std::vector<PriceLevel>& out) {
-            for (const auto& item : side) {
-                out.push_back({std::stod(item.at(0).get<std::string>()),
-                               std::stod(item.at(1).get<std::string>())});
-            }
-        };
-        read_side(j.at("b"), event.bids);
-        read_side(j.at("a"), event.asks);
-        (void)process_depth_event(event);
-        return true;
-    } catch (...) {
-        return false;
-    }
 }
 
 SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
