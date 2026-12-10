@@ -100,6 +100,14 @@ SyncResult OrderBookSync::process_depth_event(const DepthEvent& event) {
         !valid_levels(event.bids, event.asks)) {
         return require_recovery(RecoveryReason::InvalidEvent);
     }
+    if (market_ == config::MarketType::UsdMFutures) {
+        if (!event.pu_update_id) {
+            return require_recovery(RecoveryReason::MissingPreviousUpdateId);
+        }
+        if (*event.pu_update_id >= event.first_update_id) {
+            return require_recovery(RecoveryReason::InvalidEvent);
+        }
+    }
 
     if (state_ == SyncState::Buffering) {
         if (buffer_.size() >= kMaxBufferSize) {
@@ -117,13 +125,8 @@ SyncResult OrderBookSync::process_depth_event(const DepthEvent& event) {
         if (spot_has_gap(last_applied_update_id_, event.first_update_id)) {
             return require_recovery(RecoveryReason::SequenceGap);
         }
-    } else {
-        if (!event.pu_update_id) {
-            return require_recovery(RecoveryReason::MissingPreviousUpdateId);
-        }
-        if (*event.pu_update_id != last_applied_update_id_) {
-            return require_recovery(RecoveryReason::PreviousUpdateIdMismatch);
-        }
+    } else if (*event.pu_update_id != last_applied_update_id_) {
+        return require_recovery(RecoveryReason::PreviousUpdateIdMismatch);
     }
 
     book_.apply_delta(to_delta(event));
@@ -153,8 +156,9 @@ SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
             }
         } else {
             if (event.final_update_id < snapshot.last_update_id) continue;
-            if (event.first_update_id > snapshot.last_update_id ||
-                event.final_update_id < snapshot.last_update_id) {
+            // USDⓈ-M Futures bootstrap requires the first non-stale event (u >= L)
+            // to satisfy U <= L <= u.
+            if (event.first_update_id > snapshot.last_update_id) {
                 return SyncResult::SnapshotTooOld;
             }
         }
@@ -176,19 +180,22 @@ SyncResult OrderBookSync::apply_snapshot(const DepthSnapshot& snapshot) {
             !valid_levels(event.bids, event.asks)) {
             return require_recovery(RecoveryReason::InvalidEvent);
         }
+        if (market_ == config::MarketType::UsdMFutures) {
+            if (!event.pu_update_id) {
+                return require_recovery(RecoveryReason::MissingPreviousUpdateId);
+            }
+            if (*event.pu_update_id >= event.first_update_id) {
+                return require_recovery(RecoveryReason::InvalidEvent);
+            }
+        }
 
         if (event.final_update_id <= validated_id) continue;
         if (market_ == config::MarketType::Spot) {
             if (spot_has_gap(validated_id, event.first_update_id)) {
                 return require_recovery(RecoveryReason::SequenceGap);
             }
-        } else if (i != bridge_index) {
-            if (!event.pu_update_id) {
-                return require_recovery(RecoveryReason::MissingPreviousUpdateId);
-            }
-            if (*event.pu_update_id != validated_id) {
-                return require_recovery(RecoveryReason::PreviousUpdateIdMismatch);
-            }
+        } else if (i != bridge_index && *event.pu_update_id != validated_id) {
+            return require_recovery(RecoveryReason::PreviousUpdateIdMismatch);
         }
 
         replay.push_back(to_delta(event));
