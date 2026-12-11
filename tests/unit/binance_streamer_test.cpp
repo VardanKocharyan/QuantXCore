@@ -1,5 +1,6 @@
 // tests/unit/binance_streamer_test.cpp
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -14,6 +15,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -561,6 +563,7 @@ TEST(MarketTickQueueTest, RandomizedOperationsMatchBoundedFifoOracle) {
 TEST_F(BinanceStreamerLiveTest, ReceivesLiveTicksViaQueue) {
     BinanceStreamerConfig config;
     config.market = BinanceMarket::Spot;
+    config.environment = QuantXCore::config::Environment::Production;
     config.subscriptions = {
         {"BTCUSDT", BinanceStreamKind::AggTrade},
         {"ETHUSDT", BinanceStreamKind::BookTicker},
@@ -617,6 +620,7 @@ TEST_F(BinanceStreamerLiveTest, ReceivesLiveTicksViaQueue) {
 TEST_F(BinanceStreamerLiveTest, ReceivesLiveTicksViaCallback) {
     BinanceStreamerConfig config;
     config.market = BinanceMarket::Spot;
+    config.environment = QuantXCore::config::Environment::Production;
     config.subscriptions = {
         {"BTCUSDT", BinanceStreamKind::AggTrade},
         {"ETHUSDT", BinanceStreamKind::BookTicker},
@@ -674,6 +678,7 @@ TEST_F(BinanceStreamerLiveTest, ReceivesLiveTicksViaCallback) {
 TEST_F(BinanceStreamerLiveTest, StopIsCleanAndIdempotent) {
     BinanceStreamerConfig config;
     config.market = BinanceMarket::Spot;
+    config.environment = QuantXCore::config::Environment::Production;
     config.subscriptions = {{"BTCUSDT", BinanceStreamKind::AggTrade}};
 
     BinanceStreamer streamer(config);
@@ -894,6 +899,11 @@ public:
         return observed_sni_;
     }
 
+    [[nodiscard]] std::string observed_host() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return observed_host_;
+    }
+
     [[nodiscard]] std::string observed_target() const {
         std::lock_guard<std::mutex> lock(mu_);
         return observed_target_;
@@ -955,6 +965,7 @@ private:
 
         {
             std::lock_guard<std::mutex> lock(mu_);
+            observed_host_ = std::string(req[http::field::host]);
             observed_target_ = std::string(req.target());
         }
 
@@ -1001,6 +1012,7 @@ private:
     bool handshake_failed_{false};
     bool ws_handshake_succeeded_{false};
     std::string observed_sni_;
+    std::string observed_host_;
     std::string observed_target_;
 };
 
@@ -1036,9 +1048,11 @@ protected:
         return frame.dump();
     }
 
-    static BinanceStreamerConfig make_test_config(BinanceMarket market) {
+    static BinanceStreamerConfig make_test_config(BinanceMarket market,
+                                                  QuantXCore::config::Environment environment) {
         BinanceStreamerConfig config;
         config.market = market;
+        config.environment = environment;
         config.subscriptions = {{"BTCUSDT", BinanceStreamKind::AggTrade}};
         config.initial_backoff = 100ms;
         config.max_backoff = 200ms;
@@ -1056,6 +1070,195 @@ protected:
 
 } // namespace
 
+TEST(BinanceStreamerEndpointConfigTest, DefaultConfigResolvesToSpotTestnet) {
+    const BinanceStreamerConfig config{};
+    EXPECT_EQ(config.market, QuantXCore::config::MarketType::Spot);
+    EXPECT_EQ(config.environment, QuantXCore::config::Environment::SpotTestnet);
+    EXPECT_EQ(config.trading_config().market_type, QuantXCore::config::MarketType::Spot);
+    EXPECT_EQ(config.trading_config().environment, QuantXCore::config::Environment::SpotTestnet);
+
+    const BinanceStreamer streamer(config);
+    EXPECT_EQ(streamer.trading_config().market_type, QuantXCore::config::MarketType::Spot);
+    EXPECT_EQ(streamer.trading_config().environment, QuantXCore::config::Environment::SpotTestnet);
+    EXPECT_EQ(streamer.resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"stream.testnet.binance.vision", "9443"}));
+}
+
+TEST(BinanceStreamerEndpointConfigTest, AllFourValidConfigurationsResolveExpectedEndpointsAndDistinctHosts) {
+    struct Case {
+        QuantXCore::config::MarketType market;
+        QuantXCore::config::Environment environment;
+        QuantXCore::config::Endpoint expected;
+    };
+
+    const std::array<Case, 4> cases = {{
+        {QuantXCore::config::MarketType::Spot,
+         QuantXCore::config::Environment::SpotTestnet,
+         {"stream.testnet.binance.vision", "9443"}},
+        {QuantXCore::config::MarketType::Spot,
+         QuantXCore::config::Environment::Production,
+         {"stream.binance.com", "9443"}},
+        {QuantXCore::config::MarketType::UsdMFutures,
+         QuantXCore::config::Environment::FuturesTestnet,
+         {"demo-fstream.binance.com", "443"}},
+        {QuantXCore::config::MarketType::UsdMFutures,
+         QuantXCore::config::Environment::Production,
+         {"fstream.binance.com", "443"}},
+    }};
+
+    std::array<QuantXCore::config::Endpoint, 4> resolved{};
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        BinanceStreamerConfig config;
+        config.market = cases[i].market;
+        config.environment = cases[i].environment;
+
+        const BinanceStreamer streamer(config);
+        EXPECT_EQ(streamer.trading_config().market_type, cases[i].market);
+        EXPECT_EQ(streamer.trading_config().environment, cases[i].environment);
+        EXPECT_EQ(streamer.resolved_endpoint(), cases[i].expected);
+        resolved[i] = streamer.resolved_endpoint();
+    }
+
+    for (std::size_t i = 0; i < resolved.size(); ++i) {
+        for (std::size_t j = i + 1; j < resolved.size(); ++j) {
+            EXPECT_NE(resolved[i].host, resolved[j].host)
+                << "pair (" << i << ", " << j << ")";
+        }
+    }
+}
+
+TEST(BinanceStreamerEndpointConfigTest, RejectsIncompatibleAndInvalidConfigurations) {
+    struct InvalidCase {
+        QuantXCore::config::TradingConfig trading_config;
+        std::string_view expected_diagnostic_substring;
+    };
+
+    const std::array<InvalidCase, 8> invalid_cases = {{
+        {{QuantXCore::config::MarketType::Spot, QuantXCore::config::Environment::FuturesTestnet},
+         "Incompatible"},
+        {{QuantXCore::config::MarketType::UsdMFutures, QuantXCore::config::Environment::SpotTestnet},
+         "Incompatible"},
+        {{static_cast<QuantXCore::config::MarketType>(-1),
+          QuantXCore::config::Environment::Production},
+         "MarketType"},
+        {{static_cast<QuantXCore::config::MarketType>(2),
+          QuantXCore::config::Environment::SpotTestnet},
+         "MarketType"},
+        {{static_cast<QuantXCore::config::MarketType>(99),
+          QuantXCore::config::Environment::FuturesTestnet},
+         "MarketType"},
+        {{QuantXCore::config::MarketType::Spot,
+          static_cast<QuantXCore::config::Environment>(-1)},
+         "Environment"},
+        {{QuantXCore::config::MarketType::UsdMFutures,
+          static_cast<QuantXCore::config::Environment>(99)},
+         "Environment"},
+        {{static_cast<QuantXCore::config::MarketType>(-1),
+          static_cast<QuantXCore::config::Environment>(-1)},
+         "MarketType"},
+    }};
+
+    for (const auto& entry : invalid_cases) {
+        BinanceStreamerConfig config;
+        config.market = entry.trading_config.market_type;
+        config.environment = entry.trading_config.environment;
+        try {
+            (void)BinanceStreamer(config);
+            FAIL() << "Expected std::invalid_argument for invalid BinanceStreamerConfig.";
+        } catch (const std::invalid_argument& ex) {
+            EXPECT_NE(std::string_view(ex.what()).find(entry.expected_diagnostic_substring),
+                      std::string_view::npos)
+                << "Unexpected diagnostic: " << ex.what();
+        }
+    }
+}
+
+TEST(BinanceStreamerEndpointConfigTest, DomainOracleMatchesEndpointRegistry) {
+    const std::array<QuantXCore::config::MarketType, 5> markets = {
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::MarketType::UsdMFutures,
+        static_cast<QuantXCore::config::MarketType>(-1),
+        static_cast<QuantXCore::config::MarketType>(2),
+        static_cast<QuantXCore::config::MarketType>(99),
+    };
+    const std::array<QuantXCore::config::Environment, 6> environments = {
+        QuantXCore::config::Environment::SpotTestnet,
+        QuantXCore::config::Environment::FuturesTestnet,
+        QuantXCore::config::Environment::Production,
+        static_cast<QuantXCore::config::Environment>(-1),
+        static_cast<QuantXCore::config::Environment>(3),
+        static_cast<QuantXCore::config::Environment>(99),
+    };
+
+    for (const auto market : markets) {
+        for (const auto environment : environments) {
+            SCOPED_TRACE(::testing::Message()
+                         << "market=" << static_cast<int>(market)
+                         << " environment=" << static_cast<int>(environment));
+
+            BinanceStreamerConfig config;
+            config.market = market;
+            config.environment = environment;
+
+            const auto expected =
+                QuantXCore::config::try_resolve_binance_endpoints(config.trading_config());
+            if (expected.has_value()) {
+                const BinanceStreamer streamer(config);
+                EXPECT_EQ(streamer.trading_config().market_type, market);
+                EXPECT_EQ(streamer.trading_config().environment, environment);
+                EXPECT_EQ(streamer.resolved_endpoint(), expected->market_data_ws);
+            } else {
+                EXPECT_THROW((void)BinanceStreamer(config), std::invalid_argument);
+            }
+        }
+    }
+}
+
+TEST_F(BinanceStreamerTlsTest, SpotTestnetHandshakeSucceedsWithTrustedCaAndMatchingHostname) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "stream.testnet.binance.vision", "DNS:stream.testnet.binance.vision", 100);
+    LocalTlsWsServer server(leaf, combined_agg_trade_frame());
+
+    QuantXCore::data::detail::StreamerConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
+        make_test_config(BinanceMarket::Spot, QuantXCore::config::Environment::SpotTestnet),
+        std::move(override_opts));
+
+    EXPECT_EQ(streamer->trading_config().market_type, QuantXCore::config::MarketType::Spot);
+    EXPECT_EQ(streamer->trading_config().environment, QuantXCore::config::Environment::SpotTestnet);
+    EXPECT_EQ(streamer->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"stream.testnet.binance.vision", "9443"}));
+
+    streamer->start();
+
+    MarketTick tick;
+    ASSERT_TRUE(streamer->queue().wait_pop(tick, 3s));
+    EXPECT_EQ(tick.symbol, "BTCUSDT");
+    EXPECT_DOUBLE_EQ(tick.price, 43123.45);
+    EXPECT_DOUBLE_EQ(tick.volume, 0.125);
+    EXPECT_EQ(tick.trade_id, 7001u);
+
+    MarketEvent event;
+    ASSERT_TRUE(streamer->event_queue().try_pop(event));
+    ASSERT_TRUE(std::holds_alternative<TradeEvent>(event));
+    EXPECT_EQ(std::get<TradeEvent>(event).symbol, "BTCUSDT");
+
+    streamer->stop();
+    server.stop();
+
+    EXPECT_FALSE(streamer->is_running());
+    EXPECT_FALSE(streamer->is_connected());
+    EXPECT_TRUE(server.ws_handshake_succeeded());
+    EXPECT_EQ(server.observed_sni(), "stream.testnet.binance.vision");
+    EXPECT_EQ(server.observed_host(), "stream.testnet.binance.vision");
+    EXPECT_EQ(server.observed_target(), "/stream?streams=btcusdt@aggTrade");
+}
+
 TEST_F(BinanceStreamerTlsTest, SpotHandshakeSucceedsWithTrustedCaAndMatchingHostname) {
     const auto leaf = make_test_leaf(
         trusted_ca_, "stream.binance.com", "DNS:stream.binance.com", 101);
@@ -1068,7 +1271,13 @@ TEST_F(BinanceStreamerTlsTest, SpotHandshakeSucceedsWithTrustedCaAndMatchingHost
     override_opts.use_system_ca = false;
 
     auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
-        make_test_config(BinanceMarket::Spot), std::move(override_opts));
+        make_test_config(BinanceMarket::Spot, QuantXCore::config::Environment::Production),
+        std::move(override_opts));
+
+    EXPECT_EQ(streamer->trading_config().market_type, QuantXCore::config::MarketType::Spot);
+    EXPECT_EQ(streamer->trading_config().environment, QuantXCore::config::Environment::Production);
+    EXPECT_EQ(streamer->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"stream.binance.com", "9443"}));
 
     streamer->start();
 
@@ -1091,6 +1300,47 @@ TEST_F(BinanceStreamerTlsTest, SpotHandshakeSucceedsWithTrustedCaAndMatchingHost
     EXPECT_FALSE(streamer->is_connected());
     EXPECT_TRUE(server.ws_handshake_succeeded());
     EXPECT_EQ(server.observed_sni(), "stream.binance.com");
+    EXPECT_EQ(server.observed_host(), "stream.binance.com");
+    EXPECT_EQ(server.observed_target(), "/stream?streams=btcusdt@aggTrade");
+}
+
+TEST_F(BinanceStreamerTlsTest, FuturesTestnetHandshakeSucceedsWithTrustedCaAndMatchingHostname) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "demo-fstream.binance.com", "DNS:demo-fstream.binance.com", 107);
+    LocalTlsWsServer server(leaf, combined_agg_trade_frame());
+
+    QuantXCore::data::detail::StreamerConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
+        make_test_config(BinanceMarket::UsdMFutures,
+                         QuantXCore::config::Environment::FuturesTestnet),
+        std::move(override_opts));
+
+    EXPECT_EQ(streamer->trading_config().market_type, QuantXCore::config::MarketType::UsdMFutures);
+    EXPECT_EQ(streamer->trading_config().environment,
+              QuantXCore::config::Environment::FuturesTestnet);
+    EXPECT_EQ(streamer->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"demo-fstream.binance.com", "443"}));
+
+    streamer->start();
+
+    MarketTick tick;
+    ASSERT_TRUE(streamer->queue().wait_pop(tick, 3s));
+    EXPECT_EQ(tick.symbol, "BTCUSDT");
+    EXPECT_EQ(tick.trade_id, 7001u);
+
+    streamer->stop();
+    server.stop();
+
+    EXPECT_FALSE(streamer->is_running());
+    EXPECT_FALSE(streamer->is_connected());
+    EXPECT_TRUE(server.ws_handshake_succeeded());
+    EXPECT_EQ(server.observed_sni(), "demo-fstream.binance.com");
+    EXPECT_EQ(server.observed_host(), "demo-fstream.binance.com");
     EXPECT_EQ(server.observed_target(), "/stream?streams=btcusdt@aggTrade");
 }
 
@@ -1106,7 +1356,13 @@ TEST_F(BinanceStreamerTlsTest, FuturesHandshakeSucceedsWithTrustedCaAndMatchingH
     override_opts.use_system_ca = false;
 
     auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
-        make_test_config(BinanceMarket::UsdMFutures), std::move(override_opts));
+        make_test_config(BinanceMarket::UsdMFutures, QuantXCore::config::Environment::Production),
+        std::move(override_opts));
+
+    EXPECT_EQ(streamer->trading_config().market_type, QuantXCore::config::MarketType::UsdMFutures);
+    EXPECT_EQ(streamer->trading_config().environment, QuantXCore::config::Environment::Production);
+    EXPECT_EQ(streamer->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"fstream.binance.com", "443"}));
 
     streamer->start();
 
@@ -1122,6 +1378,115 @@ TEST_F(BinanceStreamerTlsTest, FuturesHandshakeSucceedsWithTrustedCaAndMatchingH
     EXPECT_FALSE(streamer->is_connected());
     EXPECT_TRUE(server.ws_handshake_succeeded());
     EXPECT_EQ(server.observed_sni(), "fstream.binance.com");
+    EXPECT_EQ(server.observed_host(), "fstream.binance.com");
+    EXPECT_EQ(server.observed_target(), "/stream?streams=btcusdt@aggTrade");
+}
+
+TEST_F(BinanceStreamerTlsTest, InvalidConfigurationThrowsBeforeOpeningConnection) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "stream.testnet.binance.vision", "DNS:stream.testnet.binance.vision", 108);
+    LocalTlsWsServer server(leaf, combined_agg_trade_frame());
+
+    // Nonexistent CA bundle would fail TLS context initialization with boost::system::system_error
+    // if TLS setup ran before configuration validation.
+    const std::filesystem::path nonexistent_ca_path = temp_dir_ / "nonexistent_ca.pem";
+
+    struct InvalidCase {
+        BinanceMarket market;
+        QuantXCore::config::Environment environment;
+        std::string_view expected_diagnostic_substring;
+    };
+
+    const std::array<InvalidCase, 7> invalid_cases = {{
+        {BinanceMarket::Spot, QuantXCore::config::Environment::FuturesTestnet, "Incompatible"},
+        {BinanceMarket::UsdMFutures, QuantXCore::config::Environment::SpotTestnet, "Incompatible"},
+        {static_cast<BinanceMarket>(-1), QuantXCore::config::Environment::Production, "MarketType"},
+        {static_cast<BinanceMarket>(99), QuantXCore::config::Environment::SpotTestnet, "MarketType"},
+        {BinanceMarket::Spot, static_cast<QuantXCore::config::Environment>(-1), "Environment"},
+        {BinanceMarket::UsdMFutures, static_cast<QuantXCore::config::Environment>(99), "Environment"},
+        {static_cast<BinanceMarket>(-1), static_cast<QuantXCore::config::Environment>(-1), "MarketType"},
+    }};
+
+    for (const auto& entry : invalid_cases) {
+        QuantXCore::data::detail::StreamerConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = nonexistent_ca_path;
+        override_opts.use_system_ca = false;
+
+        try {
+            (void)QuantXCore::data::detail::make_binance_streamer_for_test(
+                make_test_config(entry.market, entry.environment), std::move(override_opts));
+            FAIL() << "Expected std::invalid_argument before TLS initialization.";
+        } catch (const std::invalid_argument& ex) {
+            EXPECT_NE(std::string_view(ex.what()).find(entry.expected_diagnostic_substring),
+                      std::string_view::npos)
+                << "Unexpected diagnostic: " << ex.what();
+        }
+    }
+
+    server.stop();
+    EXPECT_FALSE(server.accepted_connection());
+    EXPECT_FALSE(server.ws_handshake_succeeded());
+}
+
+TEST_F(BinanceStreamerTlsTest, RejectsProductionCertificateWhenConfiguredForSpotTestnet) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "stream.binance.com", "DNS:stream.binance.com", 109);
+    LocalTlsWsServer server(leaf, combined_agg_trade_frame());
+
+    QuantXCore::data::detail::StreamerConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
+        make_test_config(BinanceMarket::Spot, QuantXCore::config::Environment::SpotTestnet),
+        std::move(override_opts));
+
+    streamer->start();
+
+    EXPECT_TRUE(server.wait_for_handshake_failure(3s));
+    EXPECT_FALSE(server.ws_handshake_succeeded());
+    EXPECT_EQ(server.observed_sni(), "stream.testnet.binance.vision");
+    EXPECT_FALSE(streamer->is_connected());
+    EXPECT_EQ(streamer->queue().size(), 0u);
+    EXPECT_EQ(streamer->event_queue().size(), 0u);
+
+    streamer->stop();
+    server.stop();
+    EXPECT_FALSE(streamer->is_running());
+}
+
+TEST_F(BinanceStreamerTlsTest, RejectsProductionCertificateWhenConfiguredForFuturesTestnet) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "fstream.binance.com", "DNS:fstream.binance.com", 110);
+    LocalTlsWsServer server(leaf, combined_agg_trade_frame());
+
+    QuantXCore::data::detail::StreamerConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
+        make_test_config(BinanceMarket::UsdMFutures,
+                         QuantXCore::config::Environment::FuturesTestnet),
+        std::move(override_opts));
+
+    streamer->start();
+
+    EXPECT_TRUE(server.wait_for_handshake_failure(3s));
+    EXPECT_FALSE(server.ws_handshake_succeeded());
+    EXPECT_EQ(server.observed_sni(), "demo-fstream.binance.com");
+    EXPECT_FALSE(streamer->is_connected());
+    EXPECT_EQ(streamer->queue().size(), 0u);
+    EXPECT_EQ(streamer->event_queue().size(), 0u);
+
+    streamer->stop();
+    server.stop();
+    EXPECT_FALSE(streamer->is_running());
 }
 
 TEST_F(BinanceStreamerTlsTest, RejectsUntrustedCertificateWithSystemCaOnly) {
@@ -1136,7 +1501,8 @@ TEST_F(BinanceStreamerTlsTest, RejectsUntrustedCertificateWithSystemCaOnly) {
     override_opts.use_system_ca = true;
 
     auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
-        make_test_config(BinanceMarket::Spot), std::move(override_opts));
+        make_test_config(BinanceMarket::Spot, QuantXCore::config::Environment::Production),
+        std::move(override_opts));
 
     streamer->start();
 
@@ -1163,7 +1529,8 @@ TEST_F(BinanceStreamerTlsTest, RejectsCertificateSignedByWrongCa) {
     override_opts.use_system_ca = false;
 
     auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
-        make_test_config(BinanceMarket::Spot), std::move(override_opts));
+        make_test_config(BinanceMarket::Spot, QuantXCore::config::Environment::Production),
+        std::move(override_opts));
 
     streamer->start();
 
@@ -1191,7 +1558,8 @@ TEST_F(BinanceStreamerTlsTest, RejectsCertificateWithMismatchedHostname) {
     override_opts.use_system_ca = false;
 
     auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
-        make_test_config(BinanceMarket::Spot), std::move(override_opts));
+        make_test_config(BinanceMarket::Spot, QuantXCore::config::Environment::Production),
+        std::move(override_opts));
 
     streamer->start();
 
@@ -1219,7 +1587,8 @@ TEST_F(BinanceStreamerTlsTest, FailsClosedWhenTlsHostnameIsInvalid) {
     override_opts.use_system_ca = false;
 
     auto streamer = QuantXCore::data::detail::make_binance_streamer_for_test(
-        make_test_config(BinanceMarket::Spot), std::move(override_opts));
+        make_test_config(BinanceMarket::Spot, QuantXCore::config::Environment::Production),
+        std::move(override_opts));
 
     streamer->start();
     std::this_thread::sleep_for(150ms);

@@ -17,6 +17,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include "QuantXCore/config/BinanceEndpoints.hpp"
 #include "QuantXCore/config/TradingConfig.hpp"
 #include "QuantXCore/data/MarketEvent.hpp"
 #include "QuantXCore/data/MarketTick.hpp"
@@ -39,6 +40,7 @@ struct StreamSubscription {
 
 struct BinanceStreamerConfig {
     config::MarketType market{config::MarketType::Spot};
+    config::Environment environment{config::Environment::SpotTestnet};
     std::vector<StreamSubscription> subscriptions;
 
     std::chrono::milliseconds initial_backoff{std::chrono::milliseconds(500)};
@@ -46,6 +48,10 @@ struct BinanceStreamerConfig {
     std::chrono::seconds read_timeout{std::chrono::seconds(20)};
 
     std::size_t queue_capacity{1u << 16};
+
+    [[nodiscard]] constexpr config::TradingConfig trading_config() const noexcept {
+        return config::TradingConfig{market, environment};
+    }
 };
 
 /**
@@ -166,6 +172,8 @@ public:
 
     [[nodiscard]] bool is_connected() const noexcept;
     [[nodiscard]] bool is_running() const noexcept;
+    [[nodiscard]] config::TradingConfig trading_config() const noexcept;
+    [[nodiscard]] config::Endpoint resolved_endpoint() const noexcept;
 
 private:
     struct Impl;

@@ -121,6 +121,7 @@ int main(int argc, char* argv[]) {
     // 3. Binance Streamer Config
     QuantXCore::data::BinanceStreamerConfig streamer_config;
     streamer_config.market = trading_config.market_type;
+    streamer_config.environment = trading_config.environment;
     streamer_config.subscriptions = {
         {"BTCUSDT", QuantXCore::data::BinanceStreamKind::AggTrade},
         {"ETHUSDT", QuantXCore::data::BinanceStreamKind::AggTrade}

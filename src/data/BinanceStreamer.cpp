@@ -25,6 +25,7 @@
 #include <optional>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 
 namespace QuantXCore::data {
 
@@ -54,20 +55,26 @@ std::string stream_kind_suffix(BinanceStreamKind kind) {
     return "aggTrade";
 }
 
-struct Endpoint {
+struct ConnectionEndpoint {
     std::string connect_host;
     std::string port;
     std::string tls_host;
 };
 
-Endpoint endpoint_for(config::MarketType market) {
-    switch (market) {
-        case config::MarketType::Spot:
-            return {"stream.binance.com", "9443", "stream.binance.com"};
-        case config::MarketType::UsdMFutures:
-            return {"fstream.binance.com", "443", "fstream.binance.com"};
+config::Endpoint resolve_ws_endpoint_or_throw(const config::TradingConfig& trading_config) {
+    const auto endpoints = config::try_resolve_binance_endpoints(trading_config);
+    if (endpoints.has_value()) {
+        return endpoints->market_data_ws;
     }
-    return {"stream.binance.com", "9443", "stream.binance.com"};
+    return config::resolve_binance_endpoints(trading_config).market_data_ws;
+}
+
+ConnectionEndpoint make_connection_endpoint(const config::Endpoint& resolved_endpoint) {
+    return ConnectionEndpoint{
+        std::string(resolved_endpoint.host),
+        std::string(resolved_endpoint.port),
+        std::string(resolved_endpoint.host),
+    };
 }
 
 std::string build_combined_path(const std::vector<StreamSubscription>& subs) {
@@ -309,7 +316,9 @@ std::size_t MarketEventQueue::size() const noexcept {
 struct BinanceStreamer::Impl {
     explicit Impl(BinanceStreamerConfig cfg)
         : config(std::move(cfg)),
-          endpoint(endpoint_for(config.market)),
+          trading_config(config.trading_config()),
+          resolved_ws_endpoint(resolve_ws_endpoint_or_throw(trading_config)),
+          endpoint(make_connection_endpoint(resolved_ws_endpoint)),
           tick_queue(config.queue_capacity),
           event_queue(config.queue_capacity),
           ssl_ctx(utils::make_client_tls_context()),
@@ -319,12 +328,14 @@ struct BinanceStreamer::Impl {
 
     Impl(BinanceStreamerConfig cfg, detail::StreamerConnectionOverride override_opts)
         : config(std::move(cfg)),
+          trading_config(config.trading_config()),
+          resolved_ws_endpoint(resolve_ws_endpoint_or_throw(trading_config)),
           endpoint{
               std::move(override_opts.connect_host),
               std::move(override_opts.connect_port),
               override_opts.tls_server_host.has_value()
                   ? std::move(*override_opts.tls_server_host)
-                  : endpoint_for(config.market).tls_host,
+                  : std::string(resolved_ws_endpoint.host),
           },
           tick_queue(config.queue_capacity),
           event_queue(config.queue_capacity),
@@ -535,7 +546,9 @@ struct BinanceStreamer::Impl {
     // ---- state ----
 
     BinanceStreamerConfig config;
-    Endpoint endpoint;
+    config::TradingConfig trading_config;
+    config::Endpoint resolved_ws_endpoint;
+    ConnectionEndpoint endpoint;
     MarketTickQueue tick_queue;
     MarketEventQueue event_queue;
 
@@ -597,6 +610,14 @@ void BinanceStreamer::stop() { impl_->stop(); }
 
 bool BinanceStreamer::is_connected() const noexcept { return impl_->connected.load(); }
 bool BinanceStreamer::is_running() const noexcept { return impl_->running.load(); }
+
+config::TradingConfig BinanceStreamer::trading_config() const noexcept {
+    return impl_->trading_config;
+}
+
+config::Endpoint BinanceStreamer::resolved_endpoint() const noexcept {
+    return impl_->resolved_ws_endpoint;
+}
 
 std::unique_ptr<BinanceStreamer> detail::make_binance_streamer_for_test(
     BinanceStreamerConfig config,
