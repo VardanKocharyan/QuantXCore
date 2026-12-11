@@ -2,6 +2,7 @@
 #define QUANTXCORE_EXECUTION_LIVE_ENGINE_HPP
 
 #include "QuantXCore/alpha/AlphaEngine.hpp"
+#include "QuantXCore/config/BinanceEndpoints.hpp"
 #include "QuantXCore/config/TradingConfig.hpp"
 #include "QuantXCore/data/BinanceStreamer.hpp"
 #include "QuantXCore/execution/BinanceOmsClient.hpp"
@@ -15,6 +16,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace QuantXCore::execution {
@@ -26,25 +28,89 @@ enum class LiveEngineMode {
     LIVE_TRADING
 };
 
+[[nodiscard]] constexpr bool is_known_live_engine_mode(LiveEngineMode mode) noexcept {
+    switch (mode) {
+        case LiveEngineMode::PAPER_TRADING:
+        case LiveEngineMode::LIVE_TRADING:
+            return true;
+    }
+    return false;
+}
+
 struct OmsStartupDecision {
     bool allowed{false};
     bool requires_oms{false};
+    std::optional<config::TradingConfig> trading_config{std::nullopt};
     std::string host;
     std::string port;
     std::string message;
 };
 
-// Enforces PAPER/LIVE isolation, Spot-only live OMS support, and credential presence.
-// Never embeds raw credential values in OmsStartupDecision::message.
+namespace detail {
+
+[[nodiscard]] constexpr bool has_ascii_control_char(std::string_view value) noexcept {
+    for (const char ch : value) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (uc < 0x20u || uc == 0x7Fu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] inline bool is_valid_credential_value(std::string_view value) {
+    if (value.empty()) {
+        return false;
+    }
+    if (utils::ConfigLoader::trim_view(value) != value) {
+        return false;
+    }
+    if (has_ascii_control_char(value)) {
+        return false;
+    }
+    return !utils::ConfigLoader::is_placeholder_value(value);
+}
+
+[[nodiscard]] inline bool text_exposes_credential(std::string_view text,
+                                                  std::string_view raw_credential) noexcept {
+    if (text.empty()) {
+        return false;
+    }
+    const std::string_view trimmed = utils::ConfigLoader::trim_view(raw_credential);
+    if (trimmed.empty()) {
+        return false;
+    }
+    return text.find(raw_credential) != std::string_view::npos ||
+           text.find(trimmed) != std::string_view::npos;
+}
+
+} // namespace detail
+
+// Enforces fail-closed PAPER/LIVE isolation, SpotTestnet-only live OMS support,
+// authoritative endpoint resolution, and strict credential validation.
+// Never embeds raw or trimmed credential values in OmsStartupDecision::message.
 [[nodiscard]] inline OmsStartupDecision evaluate_oms_startup(
     LiveEngineMode mode,
     const config::TradingConfig& trading_config,
     const std::optional<utils::BinanceCredentials>& credentials,
     const std::string& credential_error = {}) {
-    if (!trading_config.is_valid()) {
+    if (!is_known_live_engine_mode(mode)) {
         return OmsStartupDecision{
             false,
             false,
+            std::nullopt,
+            {},
+            {},
+            "Unsupported LiveEngineMode enum value."
+        };
+    }
+
+    const auto endpoints = config::try_resolve_binance_endpoints(trading_config);
+    if (!trading_config.is_valid() || !endpoints.has_value()) {
+        return OmsStartupDecision{
+            false,
+            false,
+            std::nullopt,
             {},
             {},
             "Market type and environment are incompatible."
@@ -55,6 +121,7 @@ struct OmsStartupDecision {
         return OmsStartupDecision{
             true,
             false,
+            trading_config,
             {},
             {},
             "Running in PAPER mode (OMS disabled; no exchange orders will be placed)."
@@ -65,6 +132,7 @@ struct OmsStartupDecision {
         return OmsStartupDecision{
             false,
             false,
+            std::nullopt,
             {},
             {},
             "Unsupported LIVE_TRADING configuration: USD-M Futures live execution is not "
@@ -76,6 +144,7 @@ struct OmsStartupDecision {
         return OmsStartupDecision{
             false,
             false,
+            std::nullopt,
             {},
             {},
             "Unsupported LIVE_TRADING configuration: only Binance Spot Testnet live execution "
@@ -83,16 +152,21 @@ struct OmsStartupDecision {
         };
     }
 
-    if (!credentials.has_value() || !credentials->is_complete() ||
-        utils::ConfigLoader::is_placeholder_value(credentials->api_key) ||
-        utils::ConfigLoader::is_placeholder_value(credentials->api_secret)) {
+    if (!credentials.has_value() ||
+        !detail::is_valid_credential_value(credentials->api_key) ||
+        !detail::is_valid_credential_value(credentials->api_secret)) {
+        const bool leaks_credentials =
+            credentials.has_value() &&
+            (detail::text_exposes_credential(credential_error, credentials->api_key) ||
+             detail::text_exposes_credential(credential_error, credentials->api_secret));
         return OmsStartupDecision{
             false,
             false,
+            std::nullopt,
             {},
             {},
-            credential_error.empty()
-                ? "Missing or placeholder Binance Spot Testnet credentials."
+            (credential_error.empty() || leaks_credentials)
+                ? "Missing, placeholder, or malformed Binance Spot Testnet credentials."
                 : credential_error
         };
     }
@@ -100,14 +174,54 @@ struct OmsStartupDecision {
     return OmsStartupDecision{
         true,
         true,
-        "testnet.binance.vision",
-        "443",
+        trading_config,
+        std::string(endpoints->rest.host),
+        std::string(endpoints->rest.port),
         "Binance Spot Testnet OMS enabled for LIVE_TRADING."
     };
 }
 
+// Fail-closed OMS factory backed by evaluate_oms_startup().
+// - PAPER_TRADING with a valid TradingConfig returns nullptr.
+// - LIVE_TRADING on SpotTestnet with valid non-placeholder credentials returns a
+//   BinanceOmsClient configured with the authoritative TradingConfig.
+// - Any rejected mode, TradingConfig, or credential state throws std::invalid_argument
+//   without exposing credential values.
+[[nodiscard]] inline std::shared_ptr<BinanceOmsClient> create_validated_oms_client(
+    LiveEngineMode mode,
+    const config::TradingConfig& trading_config,
+    const std::optional<utils::BinanceCredentials>& credentials,
+    const std::string& credential_error = {},
+    OmsStartupDecision* decision_out = nullptr) {
+    const auto decision = evaluate_oms_startup(
+        mode, trading_config, credentials, credential_error);
+    if (decision_out != nullptr) {
+        *decision_out = decision;
+    }
+    if (!decision.allowed) {
+        throw std::invalid_argument(decision.message);
+    }
+    if (!decision.requires_oms) {
+        return nullptr;
+    }
+    if (!credentials.has_value() || !decision.trading_config.has_value()) {
+        throw std::invalid_argument(
+            "OMS startup validation invariant violated: missing credentials or trading config.");
+    }
+    return std::make_shared<BinanceOmsClient>(
+        credentials->api_key, credentials->api_secret, *decision.trading_config);
+}
+
 class LiveEngine {
 public:
+    LiveEngine(data::BinanceStreamer& streamer,
+               alpha::AlphaEngine& alpha_engine,
+               risk::RiskEngine& risk_engine,
+               std::shared_ptr<BinanceOmsClient> oms,
+               LiveEngineMode mode,
+               config::TradingConfig trading_config,
+               double risk_fraction_per_signal = 0.02);
+
     LiveEngine(data::BinanceStreamer& streamer,
                alpha::AlphaEngine& alpha_engine,
                risk::RiskEngine& risk_engine,
@@ -140,17 +254,11 @@ public:
         db_manager_ = db_manager;
     }
 
-    void set_spot_mode(bool is_spot) {
-        if (mode_ == LiveEngineMode::LIVE_TRADING && !is_spot) {
-            throw std::invalid_argument(
-                "LiveEngine LIVE_TRADING mode supports Spot execution only; "
-                "USD-M Futures live execution is unsupported.");
-        }
-        is_spot_mode_ = is_spot;
-    }
-
     [[nodiscard]] LiveEngineMode mode() const noexcept { return mode_; }
-    [[nodiscard]] bool is_spot_mode() const noexcept { return is_spot_mode_; }
+    [[nodiscard]] config::TradingConfig trading_config() const noexcept { return trading_config_; }
+    [[nodiscard]] bool is_spot_mode() const noexcept {
+        return trading_config_.market_type == config::MarketType::Spot;
+    }
 
 private:
     void process_ticks_loop();
@@ -162,6 +270,7 @@ private:
     risk::RiskEngine& risk_engine_;
     std::shared_ptr<BinanceOmsClient> oms_;
     LiveEngineMode mode_;
+    config::TradingConfig trading_config_;
     double risk_fraction_per_signal_;
 
     std::shared_ptr<persistence::DatabaseManager> db_manager_;
@@ -173,8 +282,6 @@ private:
     std::atomic<bool> is_running_{false};
     std::atomic<uint64_t> ticks_processed_{0};
     std::thread worker_thread_;
-
-    bool is_spot_mode_{true}; 
 };
 
 } // namespace QuantXCore::execution

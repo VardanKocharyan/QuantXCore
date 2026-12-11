@@ -15,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -156,16 +157,18 @@ int main(int argc, char* argv[]) {
 
     // 6. OMS Client (never initialized in PAPER_TRADING mode)
     std::shared_ptr<QuantXCore::execution::BinanceOmsClient> oms;
-    if (oms_decision.requires_oms) {
-        oms = std::make_shared<QuantXCore::execution::BinanceOmsClient>(
-            credentials->api_key, credentials->api_secret, oms_decision.host, oms_decision.port);
+    try {
+        oms = QuantXCore::execution::create_validated_oms_client(
+            mode, trading_config, credentials, credential_error);
+    } catch (const std::invalid_argument& e) {
+        std::cerr << "[CONFIG] " << e.what() << std::endl;
+        return 1;
     }
 
     QuantXCore::execution::LiveEngine engine(
-        streamer, alpha_engine, risk_engine, oms, mode, risk_fraction_per_trade
+        streamer, alpha_engine, risk_engine, oms, mode, trading_config, risk_fraction_per_trade
     );
 
-    engine.set_spot_mode(is_spot_mode);
     engine.set_db_manager(db_manager);
 
     // 8. Start
