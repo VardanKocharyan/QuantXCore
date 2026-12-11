@@ -1,5 +1,6 @@
 #include "QuantXCore/data/BinanceStreamer.hpp"
 #include "QuantXCore/data/BinanceEventParser.hpp"
+#include "QuantXCore/utils/TlsUtils.hpp"
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -15,7 +16,6 @@
 #include <boost/beast/websocket/ssl.hpp>
 
 #include <nlohmann/json.hpp>
-#include <openssl/ssl.h>
 
 #include <algorithm>
 #include <cctype>
@@ -55,16 +55,19 @@ std::string stream_kind_suffix(BinanceStreamKind kind) {
 }
 
 struct Endpoint {
-    std::string host;
+    std::string connect_host;
     std::string port;
+    std::string tls_host;
 };
 
 Endpoint endpoint_for(config::MarketType market) {
     switch (market) {
-        case config::MarketType::Spot:        return {"stream.binance.com", "9443"};
-        case config::MarketType::UsdMFutures: return {"fstream.binance.com", "443"};
+        case config::MarketType::Spot:
+            return {"stream.binance.com", "9443", "stream.binance.com"};
+        case config::MarketType::UsdMFutures:
+            return {"fstream.binance.com", "443", "fstream.binance.com"};
     }
-    return {"stream.binance.com", "9443"};
+    return {"stream.binance.com", "9443", "stream.binance.com"};
 }
 
 std::string build_combined_path(const std::vector<StreamSubscription>& subs) {
@@ -306,8 +309,29 @@ std::size_t MarketEventQueue::size() const noexcept {
 struct BinanceStreamer::Impl {
     explicit Impl(BinanceStreamerConfig cfg)
         : config(std::move(cfg)),
+          endpoint(endpoint_for(config.market)),
           tick_queue(config.queue_capacity),
           event_queue(config.queue_capacity),
+          ssl_ctx(utils::make_client_tls_context()),
+          resolver(ioc),
+          backoff_timer(ioc),
+          rng(std::random_device{}()) {}
+
+    Impl(BinanceStreamerConfig cfg, detail::StreamerConnectionOverride override_opts)
+        : config(std::move(cfg)),
+          endpoint{
+              std::move(override_opts.connect_host),
+              std::move(override_opts.connect_port),
+              override_opts.tls_server_host.has_value()
+                  ? std::move(*override_opts.tls_server_host)
+                  : endpoint_for(config.market).tls_host,
+          },
+          tick_queue(config.queue_capacity),
+          event_queue(config.queue_capacity),
+          ssl_ctx(utils::make_client_tls_context(utils::TlsClientOptions{
+              std::move(override_opts.ca_bundle_path),
+              override_opts.use_system_ca,
+          })),
           resolver(ioc),
           backoff_timer(ioc),
           rng(std::random_device{}()) {}
@@ -387,15 +411,16 @@ struct BinanceStreamer::Impl {
 
         ws = std::make_shared<WsStream>(ioc, ssl_ctx);
 
-        const auto endpoint = endpoint_for(config.market);
-        if (!SSL_set_tlsext_host_name(ws->next_layer().native_handle(), endpoint.host.c_str())) {
+        boost::system::error_code tls_ec;
+        utils::configure_client_tls_session(ws->next_layer(), endpoint.tls_host, tls_ec);
+        if (tls_ec) {
             schedule_retry();
             return;
         }
 
         beast::get_lowest_layer(*ws).expires_after(config.read_timeout);
         resolver.async_resolve(
-            endpoint.host, endpoint.port,
+            endpoint.connect_host, endpoint.port,
             [this](beast::error_code ec, tcp::resolver::results_type results) {
                 on_resolve(ec, results);
             });
@@ -433,9 +458,8 @@ struct BinanceStreamer::Impl {
             req.set(http::field::user_agent, "QuantXCore-BinanceStreamer/1.0");
         }));
 
-        const auto endpoint = endpoint_for(config.market);
         const std::string target = build_combined_path(config.subscriptions);
-        ws->async_handshake(endpoint.host, target,
+        ws->async_handshake(endpoint.tls_host, target,
                              [this](beast::error_code ec2) { on_ws_handshake(ec2); });
     }
 
@@ -511,11 +535,12 @@ struct BinanceStreamer::Impl {
     // ---- state ----
 
     BinanceStreamerConfig config;
+    Endpoint endpoint;
     MarketTickQueue tick_queue;
     MarketEventQueue event_queue;
 
     asio::io_context ioc;
-    ssl::context ssl_ctx{ssl::context::tlsv12_client};
+    ssl::context ssl_ctx;
     tcp::resolver resolver;
     asio::steady_timer backoff_timer;
     std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work_guard;
@@ -544,6 +569,9 @@ struct BinanceStreamer::Impl {
 BinanceStreamer::BinanceStreamer(BinanceStreamerConfig config)
     : impl_(std::make_unique<Impl>(std::move(config))) {}
 
+BinanceStreamer::BinanceStreamer(TestConstructorTag, std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
 BinanceStreamer::~BinanceStreamer() = default;
 
 void BinanceStreamer::set_tick_callback(TickCallback callback) {
@@ -569,5 +597,14 @@ void BinanceStreamer::stop() { impl_->stop(); }
 
 bool BinanceStreamer::is_connected() const noexcept { return impl_->connected.load(); }
 bool BinanceStreamer::is_running() const noexcept { return impl_->running.load(); }
+
+std::unique_ptr<BinanceStreamer> detail::make_binance_streamer_for_test(
+    BinanceStreamerConfig config,
+    StreamerConnectionOverride override_opts) {
+    auto impl = std::make_unique<BinanceStreamer::Impl>(
+        std::move(config), std::move(override_opts));
+    return std::make_unique<BinanceStreamer>(
+        BinanceStreamer::TestConstructorTag{}, std::move(impl));
+}
 
 } // namespace QuantXCore::data

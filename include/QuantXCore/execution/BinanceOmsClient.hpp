@@ -1,10 +1,12 @@
 #ifndef QUANTXCORE_BINANCE_OMS_CLIENT_HPP
 #define QUANTXCORE_BINANCE_OMS_CLIENT_HPP
 
-#include <string>
-#include <memory>
-#include <vector>
 #include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 #include <nlohmann/json.hpp>
 
 namespace quantxcore::execution {
@@ -33,6 +35,29 @@ struct OrderResponse {
     std::string raw_response;
 };
 
+class BinanceOmsClient;
+
+namespace detail {
+
+// Internal connection override for deterministic offline TLS/HTTPS tests.
+// Leaves TLS peer verification and hostname verification unconditionally enabled.
+struct OmsClientConnectionOverride {
+    std::string connect_host;
+    std::string connect_port;
+    std::optional<std::string> tls_server_host = std::nullopt;
+    std::optional<std::filesystem::path> ca_bundle_path = std::nullopt;
+    bool use_system_ca{false};
+};
+
+std::unique_ptr<BinanceOmsClient> make_binance_oms_client_for_test(
+    std::string api_key,
+    std::string api_secret,
+    std::string host,
+    std::string port,
+    OmsClientConnectionOverride override_opts);
+
+} // namespace detail
+
 class BinanceOmsClient {
 public:
     BinanceOmsClient(std::string api_key, std::string api_secret,
@@ -56,7 +81,18 @@ public:
 
 private:
     class Impl;
+    struct TestConstructorTag {};
     std::unique_ptr<Impl> impl_;
+
+    friend std::unique_ptr<BinanceOmsClient> detail::make_binance_oms_client_for_test(
+        std::string api_key,
+        std::string api_secret,
+        std::string host,
+        std::string port,
+        detail::OmsClientConnectionOverride override_opts);
+
+public:
+    BinanceOmsClient(TestConstructorTag, std::unique_ptr<Impl> impl);
 };
 
 } // namespace quantxcore::execution

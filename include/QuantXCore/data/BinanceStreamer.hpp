@@ -6,9 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -95,6 +97,26 @@ private:
     std::size_t capacity_;
 };
 
+class BinanceStreamer;
+
+namespace detail {
+
+// Internal connection override for deterministic offline TLS/WebSocket tests.
+// Leaves TLS peer verification and hostname verification unconditionally enabled.
+struct StreamerConnectionOverride {
+    std::string connect_host;
+    std::string connect_port;
+    std::optional<std::string> tls_server_host = std::nullopt;
+    std::optional<std::filesystem::path> ca_bundle_path = std::nullopt;
+    bool use_system_ca{false};
+};
+
+std::unique_ptr<BinanceStreamer> make_binance_streamer_for_test(
+    BinanceStreamerConfig config,
+    StreamerConnectionOverride override_opts);
+
+} // namespace detail
+
 /**
  * @brief Asynchronous, auto-reconnecting Binance WebSocket market data
  *        streamer. Converts aggTrade / bookTicker / depth payloads into
@@ -147,7 +169,15 @@ public:
 
 private:
     struct Impl;
+    struct TestConstructorTag {};
     std::unique_ptr<Impl> impl_;
+
+    friend std::unique_ptr<BinanceStreamer> detail::make_binance_streamer_for_test(
+        BinanceStreamerConfig config,
+        detail::StreamerConnectionOverride override_opts);
+
+public:
+    BinanceStreamer(TestConstructorTag, std::unique_ptr<Impl> impl);
 };
 
 namespace detail {
