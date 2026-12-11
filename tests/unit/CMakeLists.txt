@@ -96,6 +96,17 @@ target_link_libraries(research_gbm_scenarios_test PRIVATE QuantXCore::research g
 target_compile_options(research_gbm_scenarios_test PRIVATE -Wpedantic)
 gtest_discover_tests(research_gbm_scenarios_test)
 
+add_executable(binance_endpoints_test binance_endpoints_test.cpp)
+target_include_directories(binance_endpoints_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(binance_endpoints_test PRIVATE
+    gtest
+    gtest_main
+)
+target_compile_options(binance_endpoints_test PRIVATE -Wpedantic)
+gtest_discover_tests(binance_endpoints_test)
+
 add_executable(tls_utils_test tls_utils_test.cpp)
 target_include_directories(tls_utils_test PRIVATE
     ${CMAKE_SOURCE_DIR}/include
