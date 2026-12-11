@@ -15,6 +15,7 @@ add_executable(quantxcore_unit_tests
     alpha_strategy_test.cpp
     alpha_engine_test.cpp
     rsi_strategy_test.cpp
+    binance_rest_tls_test.cpp
     binance_streamer_test.cpp
     orderbook_test.cpp
     binance_oms_test.cpp

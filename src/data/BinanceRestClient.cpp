@@ -1,4 +1,5 @@
 #include "QuantXCore/data/BinanceRestClient.hpp"
+#include "QuantXCore/utils/TlsUtils.hpp"
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -7,6 +8,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
 #include <iostream>
+#include <utility>
 
 namespace quantxcore::data {
 
@@ -19,10 +21,29 @@ using tcp = net::ip::tcp;
 class BinanceRestClient::Impl {
 public:
     Impl(std::string host, std::string port)
-        : host_(std::move(host)), port_(std::move(port)), ioc_(), ctx_(ssl::context::tlsv12_client) {
-        ctx_.set_default_verify_paths();
-        ctx_.set_verify_mode(ssl::verify_peer);
-    }
+        : host_(std::move(host)),
+          connect_host_(host_),
+          connect_port_(std::move(port)),
+          tls_host_(host_),
+          ioc_(),
+          ctx_(QuantXCore::utils::make_client_tls_context()) {}
+
+    Impl(std::string host, std::string port, detail::RestClientConnectionOverride override_opts)
+        : host_(std::move(host)),
+          connect_host_(override_opts.connect_host.empty()
+                            ? host_
+                            : std::move(override_opts.connect_host)),
+          connect_port_(override_opts.connect_port.empty()
+                            ? std::move(port)
+                            : std::move(override_opts.connect_port)),
+          tls_host_(override_opts.tls_server_host.has_value()
+                        ? std::move(*override_opts.tls_server_host)
+                        : host_),
+          ioc_(),
+          ctx_(QuantXCore::utils::make_client_tls_context(QuantXCore::utils::TlsClientOptions{
+              std::move(override_opts.ca_bundle_path),
+              override_opts.use_system_ca,
+          })) {}
 
     OrderBookSnapshot fetch_order_book_snapshot(const std::string& symbol, int limit) {
         OrderBookSnapshot snapshot;
@@ -30,13 +51,9 @@ public:
             tcp::resolver resolver(ioc_);
             ssl::stream<tcp::socket> stream(ioc_, ctx_);
 
-            // Set SNI Hostname (many hosts need this to handshake successfully)
-            if (!SSL_set_tlsext_host_name(stream.native_handle(), host_.c_str())) {
-                beast::error_code ec{static_cast<int>(::ERR_get_error()), net::error::get_ssl_category()};
-                throw beast::system_error{ec};
-            }
+            QuantXCore::utils::configure_client_tls_session(stream, tls_host_);
 
-            auto const results = resolver.resolve(host_, port_);
+            auto const results = resolver.resolve(connect_host_, connect_port_);
             net::connect(stream.next_layer(), results);
             stream.handshake(ssl::stream_base::client);
 
@@ -84,7 +101,9 @@ public:
 
 private:
     std::string host_;
-    std::string port_;
+    std::string connect_host_;
+    std::string connect_port_;
+    std::string tls_host_;
     net::io_context ioc_;
     ssl::context ctx_;
 };
@@ -92,10 +111,23 @@ private:
 BinanceRestClient::BinanceRestClient(std::string host, std::string port)
     : impl_(std::make_unique<Impl>(std::move(host), std::move(port))) {}
 
+BinanceRestClient::BinanceRestClient(TestConstructorTag, std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
 BinanceRestClient::~BinanceRestClient() = default;
 
 OrderBookSnapshot BinanceRestClient::fetch_order_book_snapshot(const std::string& symbol, int limit) {
     return impl_->fetch_order_book_snapshot(symbol, limit);
+}
+
+std::unique_ptr<BinanceRestClient> detail::make_binance_rest_client_for_test(
+    std::string host,
+    std::string port,
+    RestClientConnectionOverride override_opts) {
+    auto impl = std::make_unique<BinanceRestClient::Impl>(
+        std::move(host), std::move(port), std::move(override_opts));
+    return std::make_unique<BinanceRestClient>(
+        BinanceRestClient::TestConstructorTag{}, std::move(impl));
 }
 
 } // namespace quantxcore::data
