@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -10,6 +11,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <boost/asio/io_context.hpp>
@@ -550,4 +552,428 @@ TEST_F(BinanceRestClientTlsTest, IpLiteralEndpointOmitsSniAndVerifiesIpSan) {
     EXPECT_EQ(snapshot.last_update_id, 123456);
     EXPECT_TRUE(server.http_request_received());
     EXPECT_TRUE(server.observed_sni().empty());
+}
+
+TEST(BinanceRestClientEndpointConfigTest, DefaultConfigResolvesToSpotTestnet) {
+    const quantxcore::data::BinanceRestClient client;
+
+    ASSERT_TRUE(client.trading_config().has_value());
+    EXPECT_EQ(client.trading_config()->market_type, QuantXCore::config::MarketType::Spot);
+    EXPECT_EQ(client.trading_config()->environment, QuantXCore::config::Environment::SpotTestnet);
+    EXPECT_EQ(client.resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"testnet.binance.vision", "443"}));
+    EXPECT_EQ(client.depth_snapshot_path(), "/api/v3/depth");
+}
+
+TEST(BinanceRestClientEndpointConfigTest, AllFourValidConfigurationsResolveExpectedEndpointsAndPaths) {
+    struct Case {
+        QuantXCore::config::MarketType market;
+        QuantXCore::config::Environment environment;
+        QuantXCore::config::Endpoint expected_endpoint;
+        std::string_view expected_depth_path;
+    };
+
+    const std::array<Case, 4> cases = {{
+        {QuantXCore::config::MarketType::Spot,
+         QuantXCore::config::Environment::SpotTestnet,
+         {"testnet.binance.vision", "443"},
+         "/api/v3/depth"},
+        {QuantXCore::config::MarketType::Spot,
+         QuantXCore::config::Environment::Production,
+         {"api.binance.com", "443"},
+         "/api/v3/depth"},
+        {QuantXCore::config::MarketType::UsdMFutures,
+         QuantXCore::config::Environment::FuturesTestnet,
+         {"demo-fapi.binance.com", "443"},
+         "/fapi/v1/depth"},
+        {QuantXCore::config::MarketType::UsdMFutures,
+         QuantXCore::config::Environment::Production,
+         {"fapi.binance.com", "443"},
+         "/fapi/v1/depth"},
+    }};
+
+    std::array<std::string, 4> resolved_hosts{};
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const QuantXCore::config::TradingConfig config{cases[i].market, cases[i].environment};
+        const quantxcore::data::BinanceRestClient client(config);
+
+        ASSERT_TRUE(client.trading_config().has_value());
+        EXPECT_EQ(client.trading_config()->market_type, cases[i].market);
+        EXPECT_EQ(client.trading_config()->environment, cases[i].environment);
+        EXPECT_EQ(client.resolved_endpoint(), cases[i].expected_endpoint);
+        EXPECT_EQ(client.depth_snapshot_path(), cases[i].expected_depth_path);
+        resolved_hosts[i] = std::string(client.resolved_endpoint().host);
+    }
+
+    for (std::size_t i = 0; i < resolved_hosts.size(); ++i) {
+        for (std::size_t j = i + 1; j < resolved_hosts.size(); ++j) {
+            EXPECT_NE(resolved_hosts[i], resolved_hosts[j])
+                << "pair (" << i << ", " << j << ")";
+        }
+    }
+}
+
+TEST(BinanceRestClientEndpointConfigTest, CustomHostConstructorPreservesExplicitEndpointAndPath) {
+    const quantxcore::data::BinanceRestClient default_port_client("custom.binance.local");
+    EXPECT_FALSE(default_port_client.trading_config().has_value());
+    EXPECT_EQ(default_port_client.resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"custom.binance.local", "443"}));
+    EXPECT_EQ(default_port_client.depth_snapshot_path(), "/api/v3/depth");
+
+    const quantxcore::data::BinanceRestClient custom_client(
+        "custom.binance.local", "8443", "/fapi/v1/depth");
+    EXPECT_FALSE(custom_client.trading_config().has_value());
+    EXPECT_EQ(custom_client.resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"custom.binance.local", "8443"}));
+    EXPECT_EQ(custom_client.depth_snapshot_path(), "/fapi/v1/depth");
+}
+
+TEST(BinanceRestClientEndpointConfigTest, RejectsIncompatibleAndInvalidConfigurations) {
+    struct InvalidCase {
+        QuantXCore::config::TradingConfig trading_config;
+        std::string_view expected_diagnostic_substring;
+    };
+
+    const std::array<InvalidCase, 8> invalid_cases = {{
+        {{QuantXCore::config::MarketType::Spot, QuantXCore::config::Environment::FuturesTestnet},
+         "Incompatible"},
+        {{QuantXCore::config::MarketType::UsdMFutures, QuantXCore::config::Environment::SpotTestnet},
+         "Incompatible"},
+        {{static_cast<QuantXCore::config::MarketType>(-1),
+          QuantXCore::config::Environment::Production},
+         "MarketType"},
+        {{static_cast<QuantXCore::config::MarketType>(2),
+          QuantXCore::config::Environment::SpotTestnet},
+         "MarketType"},
+        {{static_cast<QuantXCore::config::MarketType>(99),
+          QuantXCore::config::Environment::FuturesTestnet},
+         "MarketType"},
+        {{QuantXCore::config::MarketType::Spot,
+          static_cast<QuantXCore::config::Environment>(-1)},
+         "Environment"},
+        {{QuantXCore::config::MarketType::UsdMFutures,
+          static_cast<QuantXCore::config::Environment>(99)},
+         "Environment"},
+        {{static_cast<QuantXCore::config::MarketType>(-1),
+          static_cast<QuantXCore::config::Environment>(-1)},
+         "MarketType"},
+    }};
+
+    for (const auto& entry : invalid_cases) {
+        try {
+            (void)quantxcore::data::BinanceRestClient(entry.trading_config);
+            FAIL() << "Expected std::invalid_argument for invalid TradingConfig.";
+        } catch (const std::invalid_argument& ex) {
+            EXPECT_NE(std::string_view(ex.what()).find(entry.expected_diagnostic_substring),
+                      std::string_view::npos)
+                << "Unexpected diagnostic: " << ex.what();
+        }
+    }
+}
+
+TEST(BinanceRestClientEndpointConfigTest, DomainOracleMatchesEndpointRegistry) {
+    const std::array<QuantXCore::config::MarketType, 5> markets = {
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::MarketType::UsdMFutures,
+        static_cast<QuantXCore::config::MarketType>(-1),
+        static_cast<QuantXCore::config::MarketType>(2),
+        static_cast<QuantXCore::config::MarketType>(99),
+    };
+    const std::array<QuantXCore::config::Environment, 6> environments = {
+        QuantXCore::config::Environment::SpotTestnet,
+        QuantXCore::config::Environment::FuturesTestnet,
+        QuantXCore::config::Environment::Production,
+        static_cast<QuantXCore::config::Environment>(-1),
+        static_cast<QuantXCore::config::Environment>(3),
+        static_cast<QuantXCore::config::Environment>(99),
+    };
+
+    for (const auto market : markets) {
+        for (const auto environment : environments) {
+            SCOPED_TRACE(::testing::Message()
+                         << "market=" << static_cast<int>(market)
+                         << " environment=" << static_cast<int>(environment));
+
+            const QuantXCore::config::TradingConfig config{market, environment};
+            const auto expected = QuantXCore::config::try_resolve_binance_endpoints(config);
+            if (expected.has_value()) {
+                const quantxcore::data::BinanceRestClient client(config);
+                ASSERT_TRUE(client.trading_config().has_value());
+                EXPECT_EQ(client.trading_config()->market_type, market);
+                EXPECT_EQ(client.trading_config()->environment, environment);
+                EXPECT_EQ(client.resolved_endpoint(), expected->rest);
+                EXPECT_EQ(client.depth_snapshot_path(), expected->depth_snapshot_path);
+            } else {
+                EXPECT_THROW((void)quantxcore::data::BinanceRestClient(config),
+                             std::invalid_argument);
+            }
+        }
+    }
+}
+
+TEST_F(BinanceRestClientTlsTest, SpotTestnetConfigUsesTestnetHostAndSpotDepthPath) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 208);
+    LocalTlsHttpServer server(leaf, sample_depth_response());
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        config, std::move(override_opts));
+
+    ASSERT_TRUE(client->trading_config().has_value());
+    EXPECT_EQ(client->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"testnet.binance.vision", "443"}));
+    EXPECT_EQ(client->depth_snapshot_path(), "/api/v3/depth");
+
+    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    EXPECT_EQ(snapshot.last_update_id, 123456);
+    ASSERT_EQ(snapshot.bids.size(), 2u);
+    ASSERT_EQ(snapshot.asks.size(), 2u);
+    EXPECT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
+    EXPECT_EQ(server.observed_host_header(), "testnet.binance.vision");
+    EXPECT_EQ(server.observed_target(), "/api/v3/depth?symbol=BTCUSDT&limit=5");
+}
+
+TEST_F(BinanceRestClientTlsTest, SpotProductionConfigUsesProductionHostAndSpotDepthPath) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 209);
+    LocalTlsHttpServer server(leaf, sample_depth_response());
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::Production,
+    };
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        config, std::move(override_opts));
+
+    ASSERT_TRUE(client->trading_config().has_value());
+    EXPECT_EQ(client->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"api.binance.com", "443"}));
+    EXPECT_EQ(client->depth_snapshot_path(), "/api/v3/depth");
+
+    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    EXPECT_EQ(snapshot.last_update_id, 123456);
+    ASSERT_EQ(snapshot.bids.size(), 2u);
+    ASSERT_EQ(snapshot.asks.size(), 2u);
+    EXPECT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_sni(), "api.binance.com");
+    EXPECT_EQ(server.observed_host_header(), "api.binance.com");
+    EXPECT_EQ(server.observed_target(), "/api/v3/depth?symbol=BTCUSDT&limit=5");
+}
+
+TEST_F(BinanceRestClientTlsTest, FuturesTestnetConfigUsesFuturesTestnetHostAndFuturesDepthPath) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "demo-fapi.binance.com", "DNS:demo-fapi.binance.com", 210);
+    const std::string futures_depth_response =
+        R"({"lastUpdateId":987654,"E":1700000000100,"T":1700000000099,"bids":[["43000.50","1.25"]],"asks":[["43001.00","0.75"]]})";
+    LocalTlsHttpServer server(leaf, futures_depth_response);
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::UsdMFutures,
+        QuantXCore::config::Environment::FuturesTestnet,
+    };
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        config, std::move(override_opts));
+
+    ASSERT_TRUE(client->trading_config().has_value());
+    EXPECT_EQ(client->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"demo-fapi.binance.com", "443"}));
+    EXPECT_EQ(client->depth_snapshot_path(), "/fapi/v1/depth");
+
+    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    EXPECT_EQ(snapshot.last_update_id, 987654);
+    ASSERT_EQ(snapshot.bids.size(), 1u);
+    EXPECT_DOUBLE_EQ(snapshot.bids[0].first, 43000.50);
+    EXPECT_DOUBLE_EQ(snapshot.bids[0].second, 1.25);
+    ASSERT_EQ(snapshot.asks.size(), 1u);
+    EXPECT_DOUBLE_EQ(snapshot.asks[0].first, 43001.00);
+    EXPECT_DOUBLE_EQ(snapshot.asks[0].second, 0.75);
+    EXPECT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_sni(), "demo-fapi.binance.com");
+    EXPECT_EQ(server.observed_host_header(), "demo-fapi.binance.com");
+    EXPECT_EQ(server.observed_target(), "/fapi/v1/depth?symbol=BTCUSDT&limit=5");
+}
+
+TEST_F(BinanceRestClientTlsTest, FuturesProductionConfigUsesFuturesProductionHostAndFuturesDepthPath) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "fapi.binance.com", "DNS:fapi.binance.com", 211);
+    const std::string futures_depth_response =
+        R"({"lastUpdateId":555444,"E":1700000000200,"T":1700000000199,"bids":[["43100.00","2.50"]],"asks":[["43100.50","1.50"]]})";
+    LocalTlsHttpServer server(leaf, futures_depth_response);
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::UsdMFutures,
+        QuantXCore::config::Environment::Production,
+    };
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        config, std::move(override_opts));
+
+    ASSERT_TRUE(client->trading_config().has_value());
+    EXPECT_EQ(client->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"fapi.binance.com", "443"}));
+    EXPECT_EQ(client->depth_snapshot_path(), "/fapi/v1/depth");
+
+    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    EXPECT_EQ(snapshot.last_update_id, 555444);
+    ASSERT_EQ(snapshot.bids.size(), 1u);
+    ASSERT_EQ(snapshot.asks.size(), 1u);
+    EXPECT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_sni(), "fapi.binance.com");
+    EXPECT_EQ(server.observed_host_header(), "fapi.binance.com");
+    EXPECT_EQ(server.observed_target(), "/fapi/v1/depth?symbol=BTCUSDT&limit=5");
+}
+
+TEST_F(BinanceRestClientTlsTest, InvalidTradingConfigThrowsBeforeTlsInitOrConnection) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 212);
+    LocalTlsHttpServer server(leaf, sample_depth_response());
+
+    // Nonexistent CA bundle would fail TLS context initialization with boost::system::system_error
+    // if TLS setup ran before configuration validation.
+    const std::filesystem::path nonexistent_ca_path = temp_dir_ / "nonexistent_ca.pem";
+
+    struct InvalidCase {
+        QuantXCore::config::TradingConfig config;
+        std::string_view expected_diagnostic_substring;
+    };
+
+    const std::array<InvalidCase, 7> invalid_cases = {{
+        {{QuantXCore::config::MarketType::Spot, QuantXCore::config::Environment::FuturesTestnet},
+         "Incompatible"},
+        {{QuantXCore::config::MarketType::UsdMFutures, QuantXCore::config::Environment::SpotTestnet},
+         "Incompatible"},
+        {{static_cast<QuantXCore::config::MarketType>(-1),
+          QuantXCore::config::Environment::Production},
+         "MarketType"},
+        {{static_cast<QuantXCore::config::MarketType>(99),
+          QuantXCore::config::Environment::SpotTestnet},
+         "MarketType"},
+        {{QuantXCore::config::MarketType::Spot,
+          static_cast<QuantXCore::config::Environment>(-1)},
+         "Environment"},
+        {{QuantXCore::config::MarketType::UsdMFutures,
+          static_cast<QuantXCore::config::Environment>(99)},
+         "Environment"},
+        {{static_cast<QuantXCore::config::MarketType>(-1),
+          static_cast<QuantXCore::config::Environment>(-1)},
+         "MarketType"},
+    }};
+
+    for (const auto& entry : invalid_cases) {
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = nonexistent_ca_path;
+        override_opts.use_system_ca = false;
+
+        try {
+            (void)quantxcore::data::detail::make_binance_rest_client_for_test(
+                entry.config, std::move(override_opts));
+            FAIL() << "Expected std::invalid_argument before TLS initialization.";
+        } catch (const std::invalid_argument& ex) {
+            EXPECT_NE(std::string_view(ex.what()).find(entry.expected_diagnostic_substring),
+                      std::string_view::npos)
+                << "Unexpected diagnostic: " << ex.what();
+        }
+    }
+
+    server.stop();
+    EXPECT_FALSE(server.accepted_connection());
+    EXPECT_FALSE(server.http_request_received());
+}
+
+TEST_F(BinanceRestClientTlsTest, RejectsProductionCertificateWhenConfiguredForSpotTestnet) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 213);
+    LocalTlsHttpServer server(leaf, sample_depth_response());
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        config, std::move(override_opts));
+
+    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+
+    EXPECT_TRUE(server.wait_for_handshake_failure(3s));
+    server.stop();
+
+    EXPECT_EQ(snapshot.last_update_id, 0);
+    EXPECT_TRUE(snapshot.bids.empty());
+    EXPECT_TRUE(snapshot.asks.empty());
+    EXPECT_FALSE(server.http_request_received());
+    EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
+}
+
+TEST_F(BinanceRestClientTlsTest, RejectsProductionCertificateWhenConfiguredForFuturesTestnet) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "fapi.binance.com", "DNS:fapi.binance.com", 214);
+    LocalTlsHttpServer server(leaf, sample_depth_response());
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::UsdMFutures,
+        QuantXCore::config::Environment::FuturesTestnet,
+    };
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        config, std::move(override_opts));
+
+    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+
+    EXPECT_TRUE(server.wait_for_handshake_failure(3s));
+    server.stop();
+
+    EXPECT_EQ(snapshot.last_update_id, 0);
+    EXPECT_TRUE(snapshot.bids.empty());
+    EXPECT_TRUE(snapshot.asks.empty());
+    EXPECT_FALSE(server.http_request_received());
+    EXPECT_EQ(server.observed_sni(), "demo-fapi.binance.com");
 }
