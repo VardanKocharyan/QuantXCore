@@ -1,6 +1,8 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -10,6 +12,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <boost/asio/io_context.hpp>
@@ -623,4 +626,274 @@ TEST_F(BinanceOmsClientTlsTest, IpLiteralEndpointOmitsSniAndVerifiesIpSan) {
     EXPECT_EQ(res.order_id, 42);
     EXPECT_TRUE(server.http_request_received());
     EXPECT_TRUE(server.observed_sni().empty());
+}
+
+TEST_F(BinanceOmsClientTlsTest, SpotTestnetConfigUsesTestnetHostForSniAndHostHeader) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 310);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-testnet-key", "spot-testnet-secret", config, std::move(override_opts));
+
+    ASSERT_TRUE(client->trading_config().has_value());
+    EXPECT_EQ(client->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"testnet.binance.vision", "443"}));
+
+    const auto res = client->query_order("BTCUSDT", 42);
+    server.stop();
+
+    EXPECT_TRUE(res.success);
+    EXPECT_EQ(res.order_id, 42);
+    EXPECT_EQ(res.status, "FILLED");
+    EXPECT_DOUBLE_EQ(res.executed_qty, 0.25);
+    EXPECT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_method(), http::verb::get);
+    EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
+    EXPECT_EQ(server.observed_host_header(), "testnet.binance.vision");
+    EXPECT_EQ(server.observed_api_key(), "spot-testnet-key");
+    EXPECT_EQ(server.observed_target().rfind("/api/v3/order?symbol=BTCUSDT&orderId=42&timestamp=", 0), 0u);
+}
+
+TEST_F(BinanceOmsClientTlsTest, SpotProductionConfigUsesProductionHostForSniAndHostHeader) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 311);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::Production,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-prod-key", "spot-prod-secret", config, std::move(override_opts));
+
+    ASSERT_TRUE(client->trading_config().has_value());
+    EXPECT_EQ(client->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"api.binance.com", "443"}));
+
+    quantxcore::execution::OrderRequest req;
+    req.symbol = "BTCUSDT";
+    req.side = quantxcore::execution::OrderSide::BUY;
+    req.type = quantxcore::execution::OrderType::LIMIT;
+    req.quantity = 0.25;
+    req.price = 43000.0;
+    req.time_in_force = quantxcore::execution::TimeInForce::GTC;
+
+    const auto res = client->place_order(req);
+    server.stop();
+
+    EXPECT_TRUE(res.success);
+    EXPECT_EQ(res.order_id, 42);
+    EXPECT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_method(), http::verb::post);
+    EXPECT_EQ(server.observed_sni(), "api.binance.com");
+    EXPECT_EQ(server.observed_host_header(), "api.binance.com");
+    EXPECT_EQ(server.observed_api_key(), "spot-prod-key");
+}
+
+// Verifies Futures Testnet endpoint resolution, TLS SNI/hostname verification, and HTTP Host
+// routing against a local TLS mock server. Does not validate Futures OMS order/account API
+// semantics (current OMS REST paths remain Spot-specific).
+TEST_F(BinanceOmsClientTlsTest, FuturesTestnetConfigUsesFuturesTestnetHostForSniAndHostHeader) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "demo-fapi.binance.com", "DNS:demo-fapi.binance.com", 312);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::UsdMFutures,
+        QuantXCore::config::Environment::FuturesTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "futures-testnet-key", "futures-testnet-secret", config, std::move(override_opts));
+
+    ASSERT_TRUE(client->trading_config().has_value());
+    EXPECT_EQ(client->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"demo-fapi.binance.com", "443"}));
+
+    const auto res = client->cancel_order("BTCUSDT", 42);
+    server.stop();
+
+    EXPECT_TRUE(res.success);
+    EXPECT_EQ(res.order_id, 42);
+    EXPECT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_method(), http::verb::delete_);
+    EXPECT_EQ(server.observed_sni(), "demo-fapi.binance.com");
+    EXPECT_EQ(server.observed_host_header(), "demo-fapi.binance.com");
+    EXPECT_EQ(server.observed_api_key(), "futures-testnet-key");
+}
+
+// Verifies Futures Production endpoint resolution, TLS SNI/hostname verification, and HTTP Host
+// routing against a local TLS mock server. Does not validate Futures OMS order/account API
+// semantics (current OMS REST paths remain Spot-specific).
+TEST_F(BinanceOmsClientTlsTest, FuturesProductionConfigUsesFuturesProductionHostForSniAndHostHeader) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "fapi.binance.com", "DNS:fapi.binance.com", 313);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::UsdMFutures,
+        QuantXCore::config::Environment::Production,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "futures-prod-key", "futures-prod-secret", config, std::move(override_opts));
+
+    ASSERT_TRUE(client->trading_config().has_value());
+    EXPECT_EQ(client->resolved_endpoint(),
+              (QuantXCore::config::Endpoint{"fapi.binance.com", "443"}));
+
+    const auto res = client->query_order("BTCUSDT", 42);
+    server.stop();
+
+    EXPECT_TRUE(res.success);
+    EXPECT_EQ(res.order_id, 42);
+    EXPECT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_method(), http::verb::get);
+    EXPECT_EQ(server.observed_sni(), "fapi.binance.com");
+    EXPECT_EQ(server.observed_host_header(), "fapi.binance.com");
+    EXPECT_EQ(server.observed_api_key(), "futures-prod-key");
+}
+
+TEST_F(BinanceOmsClientTlsTest, InvalidTradingConfigThrowsBeforeTlsInitOrConnection) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 314);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    // Nonexistent CA bundle would fail TLS context initialization with boost::system::system_error
+    // if TLS setup ran before configuration validation.
+    const std::filesystem::path nonexistent_ca_path = temp_dir_ / "nonexistent_ca.pem";
+
+    struct InvalidCase {
+        QuantXCore::config::TradingConfig config;
+        std::string_view expected_diagnostic_substring;
+    };
+
+    const std::array<InvalidCase, 7> invalid_cases = {{
+        {{QuantXCore::config::MarketType::Spot, QuantXCore::config::Environment::FuturesTestnet},
+         "Incompatible"},
+        {{QuantXCore::config::MarketType::UsdMFutures, QuantXCore::config::Environment::SpotTestnet},
+         "Incompatible"},
+        {{static_cast<QuantXCore::config::MarketType>(-1),
+          QuantXCore::config::Environment::Production},
+         "MarketType"},
+        {{static_cast<QuantXCore::config::MarketType>(99),
+          QuantXCore::config::Environment::SpotTestnet},
+         "MarketType"},
+        {{QuantXCore::config::MarketType::Spot,
+          static_cast<QuantXCore::config::Environment>(-1)},
+         "Environment"},
+        {{QuantXCore::config::MarketType::UsdMFutures,
+          static_cast<QuantXCore::config::Environment>(99)},
+         "Environment"},
+        {{static_cast<QuantXCore::config::MarketType>(-1),
+          static_cast<QuantXCore::config::Environment>(-1)},
+         "MarketType"},
+    }};
+
+    for (const auto& entry : invalid_cases) {
+        quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = nonexistent_ca_path;
+        override_opts.use_system_ca = false;
+
+        try {
+            (void)quantxcore::execution::detail::make_binance_oms_client_for_test(
+                "test-api-key", "test-api-secret", entry.config, std::move(override_opts));
+            FAIL() << "Expected std::invalid_argument before TLS initialization.";
+        } catch (const std::invalid_argument& ex) {
+            EXPECT_NE(std::string_view(ex.what()).find(entry.expected_diagnostic_substring),
+                      std::string_view::npos)
+                << "Unexpected diagnostic: " << ex.what();
+        }
+    }
+
+    server.stop();
+    EXPECT_FALSE(server.accepted_connection());
+    EXPECT_FALSE(server.http_request_received());
+}
+
+TEST_F(BinanceOmsClientTlsTest, RejectsProductionCertificateWhenConfiguredForSpotTestnet) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 315);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-testnet-key", "spot-testnet-secret", config, std::move(override_opts));
+
+    const auto res = client->query_order("BTCUSDT", 42);
+
+    EXPECT_TRUE(server.wait_for_handshake_failure(3s));
+    server.stop();
+
+    EXPECT_FALSE(res.success);
+    EXPECT_EQ(res.order_id, 0);
+    EXPECT_FALSE(server.http_request_received());
+    EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
+}
+
+TEST_F(BinanceOmsClientTlsTest, RejectsProductionCertificateWhenConfiguredForFuturesTestnet) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "fapi.binance.com", "DNS:fapi.binance.com", 316);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::UsdMFutures,
+        QuantXCore::config::Environment::FuturesTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "futures-testnet-key", "futures-testnet-secret", config, std::move(override_opts));
+
+    const auto res = client->query_order("BTCUSDT", 42);
+
+    EXPECT_TRUE(server.wait_for_handshake_failure(3s));
+    server.stop();
+
+    EXPECT_FALSE(res.success);
+    EXPECT_EQ(res.order_id, 0);
+    EXPECT_FALSE(server.http_request_received());
+    EXPECT_EQ(server.observed_sni(), "demo-fapi.binance.com");
 }

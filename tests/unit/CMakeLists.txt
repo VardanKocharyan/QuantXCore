@@ -96,6 +96,54 @@ target_link_libraries(research_gbm_scenarios_test PRIVATE QuantXCore::research g
 target_compile_options(research_gbm_scenarios_test PRIVATE -Wpedantic)
 gtest_discover_tests(research_gbm_scenarios_test)
 
+add_executable(binance_endpoints_test binance_endpoints_test.cpp)
+target_include_directories(binance_endpoints_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(binance_endpoints_test PRIVATE
+    gtest
+    gtest_main
+)
+target_compile_options(binance_endpoints_test PRIVATE -Wpedantic)
+gtest_discover_tests(binance_endpoints_test)
+
+add_executable(app_config_test app_config_test.cpp)
+target_include_directories(app_config_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(app_config_test PRIVATE
+    gtest
+    gtest_main
+)
+target_compile_options(app_config_test PRIVATE -Wpedantic)
+gtest_discover_tests(app_config_test)
+
+add_executable(app_bootstrap_test app_bootstrap_test.cpp)
+target_include_directories(app_bootstrap_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(app_bootstrap_test PRIVATE
+    QuantXCore::app
+    gtest
+    gtest_main
+)
+target_compile_options(app_bootstrap_test PRIVATE -Wpedantic)
+gtest_discover_tests(app_bootstrap_test)
+
+if(UNIX)
+    add_executable(main_cli_test main_cli_test.cpp)
+    target_compile_definitions(main_cli_test PRIVATE
+        QUANTXCORE_EXE_PATH="$<TARGET_FILE:quantxcore>"
+    )
+    target_link_libraries(main_cli_test PRIVATE
+        gtest
+        gtest_main
+    )
+    target_compile_options(main_cli_test PRIVATE -Wpedantic)
+    add_dependencies(main_cli_test quantxcore)
+    gtest_discover_tests(main_cli_test)
+endif()
+
 add_executable(tls_utils_test tls_utils_test.cpp)
 target_include_directories(tls_utils_test PRIVATE
     ${CMAKE_SOURCE_DIR}/include

@@ -67,22 +67,86 @@ LiveEngine::LiveEngine(data::BinanceStreamer& streamer,
                        risk::RiskEngine& risk_engine,
                        std::shared_ptr<BinanceOmsClient> oms,
                        LiveEngineMode mode,
+                       config::TradingConfig trading_config,
                        double risk_fraction_per_signal)
     : streamer_(streamer),
       alpha_engine_(alpha_engine),
       risk_engine_(risk_engine),
       oms_(std::move(oms)),
       mode_(mode),
+      trading_config_(trading_config),
       risk_fraction_per_signal_(risk_fraction_per_signal) {
-    if (mode_ == LiveEngineMode::LIVE_TRADING && !oms_) {
+    if (!is_known_live_engine_mode(mode_)) {
+        throw std::invalid_argument(
+            "LiveEngine received an unsupported LiveEngineMode enum value.");
+    }
+
+    const auto expected_endpoints = config::try_resolve_binance_endpoints(trading_config_);
+    if (!trading_config_.is_valid() || !expected_endpoints.has_value()) {
+        throw std::invalid_argument(
+            "LiveEngine received an invalid or incompatible TradingConfig.");
+    }
+
+    if (streamer_.trading_config() != trading_config_) {
+        throw std::invalid_argument(
+            "LiveEngine TradingConfig does not match BinanceStreamer TradingConfig.");
+    }
+
+    if (mode_ == LiveEngineMode::PAPER_TRADING) {
+        if (oms_) {
+            throw std::invalid_argument(
+                "LiveEngine PAPER_TRADING mode must not attach a live OMS client.");
+        }
+        return;
+    }
+
+    if (trading_config_.market_type != config::MarketType::Spot) {
+        throw std::invalid_argument(
+            "LiveEngine LIVE_TRADING mode supports Spot execution only; "
+            "USD-M Futures live execution is unsupported.");
+    }
+
+    if (trading_config_.environment != config::Environment::SpotTestnet) {
+        throw std::invalid_argument(
+            "LiveEngine LIVE_TRADING mode supports Binance Spot Testnet only; "
+            "Production live execution is disabled.");
+    }
+
+    if (!oms_) {
         throw std::invalid_argument(
             "LiveEngine LIVE_TRADING mode requires a non-null OMS client.");
     }
-    if (mode_ == LiveEngineMode::PAPER_TRADING && oms_) {
+
+    const auto oms_config = oms_->trading_config();
+    if (!oms_config.has_value()) {
         throw std::invalid_argument(
-            "LiveEngine PAPER_TRADING mode must not attach a live OMS client.");
+            "LiveEngine LIVE_TRADING mode requires an OMS client configured with TradingConfig.");
+    }
+
+    if (*oms_config != trading_config_) {
+        throw std::invalid_argument(
+            "LiveEngine TradingConfig does not match BinanceOmsClient TradingConfig.");
+    }
+
+    if (oms_->resolved_endpoint() != expected_endpoints->rest) {
+        throw std::invalid_argument(
+            "LiveEngine BinanceOmsClient resolved endpoint does not match TradingConfig.");
     }
 }
+
+LiveEngine::LiveEngine(data::BinanceStreamer& streamer,
+                       alpha::AlphaEngine& alpha_engine,
+                       risk::RiskEngine& risk_engine,
+                       std::shared_ptr<BinanceOmsClient> oms,
+                       LiveEngineMode mode,
+                       double risk_fraction_per_signal)
+    : LiveEngine(streamer,
+                 alpha_engine,
+                 risk_engine,
+                 std::move(oms),
+                 mode,
+                 streamer.trading_config(),
+                 risk_fraction_per_signal) {}
 
 LiveEngine::~LiveEngine() {
     stop();
@@ -218,7 +282,7 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
                   << "│ " << Color::BOLD << Color::WHITE << "                    QUANTXCORE LIVE DASHBOARD                        " << Color::RESET << Color::BLUE << "│\n"
                   << "├──────────────────────────────────────────────────────────────────────┤\n"
                   << "│ " << Color::RESET << "Mode: " << (mode_ == LiveEngineMode::LIVE_TRADING ? Color::GREEN + std::string("LIVE TRADING") : Color::YELLOW + std::string("PAPER TRADING")) << Color::RESET
-                  << " | Market: " << (is_spot_mode_ ? Color::CYAN + std::string("SPOT") : Color::MAGENTA + std::string("FUTURES")) << Color::RESET
+                  << " | Market: " << (is_spot_mode() ? Color::CYAN + std::string("SPOT") : Color::MAGENTA + std::string("FUTURES")) << Color::RESET
                   << " | Balance: " << Color::GREEN << Color::BOLD << "$" << fmt_val(current_bal, 2) << " USDT" << Color::RESET << "\n"
                   << "│ " << Color::RESET << "Active Pos: " << Color::CYAN << acc_state.open_positions_count << Color::RESET
                   << " | Processed Ticks: " << Color::WHITE << count << Color::RESET
@@ -387,7 +451,7 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
         bool has_active_pos = risk_engine_.has_position(tick.symbol);
 
         // SPOT Rules
-        if (is_spot_mode_) {
+        if (is_spot_mode()) {
             if (signal.type == alpha::SignalType::SELL && !has_active_pos) {
                 continue;
             }

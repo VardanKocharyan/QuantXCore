@@ -38,6 +38,8 @@ struct TradingConfig {
         }
         return false;
     }
+
+    [[nodiscard]] constexpr bool operator==(const TradingConfig&) const noexcept = default;
 };
 
 } // namespace QuantXCore::config
