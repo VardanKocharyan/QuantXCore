@@ -107,6 +107,17 @@ target_link_libraries(binance_endpoints_test PRIVATE
 target_compile_options(binance_endpoints_test PRIVATE -Wpedantic)
 gtest_discover_tests(binance_endpoints_test)
 
+add_executable(app_config_test app_config_test.cpp)
+target_include_directories(app_config_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(app_config_test PRIVATE
+    gtest
+    gtest_main
+)
+target_compile_options(app_config_test PRIVATE -Wpedantic)
+gtest_discover_tests(app_config_test)
+
 add_executable(tls_utils_test tls_utils_test.cpp)
 target_include_directories(tls_utils_test PRIVATE
     ${CMAKE_SOURCE_DIR}/include
