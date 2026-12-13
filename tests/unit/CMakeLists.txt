@@ -118,6 +118,18 @@ target_link_libraries(app_config_test PRIVATE
 target_compile_options(app_config_test PRIVATE -Wpedantic)
 gtest_discover_tests(app_config_test)
 
+add_executable(app_bootstrap_test app_bootstrap_test.cpp)
+target_include_directories(app_bootstrap_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(app_bootstrap_test PRIVATE
+    QuantXCore::app
+    gtest
+    gtest_main
+)
+target_compile_options(app_bootstrap_test PRIVATE -Wpedantic)
+gtest_discover_tests(app_bootstrap_test)
+
 add_executable(tls_utils_test tls_utils_test.cpp)
 target_include_directories(tls_utils_test PRIVATE
     ${CMAKE_SOURCE_DIR}/include
