@@ -12,6 +12,8 @@ The repository is organized into the following modules:
 
 | Module | Responsibility |
 |---|---|
+| `app` | Application bootstrap, runtime component wiring, and lifecycle ownership (`AppBootstrap`, `ApplicationRuntime`) |
+| `config` | Pure CLI/environment configuration parsing (`AppConfig`), `TradingConfig`, and authoritative Binance endpoint registry |
 | `data` | Market data interfaces, Binance connectivity, CSV tick parsing, order book handling, and Redis streaming |
 | `alpha` | Trading signals, strategy interfaces, moving-average crossover, RSI, and additional strategy implementations |
 | `risk` | Risk checks, position sizing, risk limits, and position risk tracking |
@@ -43,6 +45,8 @@ QuantXCore/
 │   └── QuantXCore/
 │       ├── alpha/
 │       ├── analytics/
+│       ├── app/
+│       ├── config/
 │       ├── data/
 │       ├── execution/
 │       ├── persistence/
@@ -52,6 +56,7 @@ QuantXCore/
 ├── src/
 │   ├── alpha/
 │   ├── analytics/
+│   ├── app/
 │   ├── data/
 │   ├── execution/
 │   ├── portfolio/
@@ -130,7 +135,27 @@ ctest --test-dir cmake-build-asan --output-on-failure --no-tests=error
 
 ## Configuration and Credentials
 
-Use `.env.example` as a reference for local environment configuration, where applicable. Keep local `.env` files, API credentials, and other secrets out of version control.
+### CLI Options and Environment Variables
+
+The `quantxcore` executable is configured non-interactively with strict precedence:
+**CLI arguments > process environment > defaults**.
+
+| CLI Flag | Process Env Variable | Default | Notes |
+|---|---|---|---|
+| `--market <spot\|futures\|usdm-futures>` | `QUANTXCORE_MARKET` | `spot` | Binance market type |
+| `--env <spot-testnet\|futures-testnet\|production>` | `QUANTXCORE_ENVIRONMENT` | Matching market Testnet | Must be compatible with `--market` |
+| `--mode <paper\|live>` | `QUANTXCORE_MODE` | `paper` | `paper` never instantiates an OMS client |
+| `--capital <positive-number>` | `QUANTXCORE_CAPITAL` | `1000.0` | Finite positive allocation in USDT |
+| `--db-path <path>` | `QUANTXCORE_DB_PATH` | `quantxcore_trading.db` | SQLite database path |
+| `--allow-live-trading` | *(CLI-only; no env var)* | `false` | Required explicitly whenever `--mode live` is selected |
+| `--help` | — | — | Prints usage and exits with status `0` |
+
+### `.env` Isolation Policy
+
+- `AppConfig` parsing reads **only** CLI arguments and the pre-existing process environment (`QUANTXCORE_*`); `.env` files never influence `AppConfig` fields or defaults.
+- `.env` files are never read in `paper` mode or for unsupported `live` targets, and bootstrap never mutates the global process environment.
+- For eligible Binance Spot Testnet `live` runs (with `--allow-live-trading`), bootstrap reads only `BINANCE_TESTNET_API_KEY` and `BINANCE_TESTNET_API_SECRET` from the resolved `.env` file (or `QUANTXCORE_ENV_FILE`), with pre-existing process environment variables taking strict precedence over `.env` entries.
+- Use `.env.example` as a reference for local credential setup. Keep local `.env` files, API credentials, and other secrets out of version control.
 
 Do not commit live exchange credentials or use real funds without independently reviewing the system's behavior and risk controls.
 

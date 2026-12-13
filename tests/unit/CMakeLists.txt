@@ -130,6 +130,20 @@ target_link_libraries(app_bootstrap_test PRIVATE
 target_compile_options(app_bootstrap_test PRIVATE -Wpedantic)
 gtest_discover_tests(app_bootstrap_test)
 
+if(UNIX)
+    add_executable(main_cli_test main_cli_test.cpp)
+    target_compile_definitions(main_cli_test PRIVATE
+        QUANTXCORE_EXE_PATH="$<TARGET_FILE:quantxcore>"
+    )
+    target_link_libraries(main_cli_test PRIVATE
+        gtest
+        gtest_main
+    )
+    target_compile_options(main_cli_test PRIVATE -Wpedantic)
+    add_dependencies(main_cli_test quantxcore)
+    gtest_discover_tests(main_cli_test)
+endif()
+
 add_executable(tls_utils_test tls_utils_test.cpp)
 target_include_directories(tls_utils_test PRIVATE
     ${CMAKE_SOURCE_DIR}/include
