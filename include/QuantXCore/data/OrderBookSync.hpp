@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,10 @@ struct DepthSnapshot {
     std::uint64_t last_update_id{0};
     std::vector<DepthLevel> bids;
     std::vector<DepthLevel> asks;
+    std::optional<std::int64_t> event_time_ms;        ///< Binance Futures "E", when present
+    std::optional<std::int64_t> transaction_time_ms;  ///< Binance Futures "T", when present
+    std::optional<std::int64_t> received_time_ms;     ///< Local Unix epoch ms on receipt
+    std::string symbol;                               ///< Requested symbol, when populated
 };
 
 enum class SyncState {
