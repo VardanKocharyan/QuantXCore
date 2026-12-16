@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,9 @@
 namespace QuantXCore::execution {
 
 using BinanceOmsClient = quantxcore::execution::BinanceOmsClient;
+using OmsErrorCode = quantxcore::execution::OmsErrorCode;
+using OmsError = quantxcore::execution::OmsError;
+using BalanceResult = quantxcore::execution::BalanceResult;
 
 enum class LiveEngineMode {
     PAPER_TRADING,
@@ -47,6 +51,8 @@ struct OmsStartupDecision {
 };
 
 namespace detail {
+
+struct LiveEngineTestAccess;
 
 [[nodiscard]] constexpr bool has_ascii_control_char(std::string_view value) noexcept {
     for (const char ch : value) {
@@ -260,10 +266,26 @@ public:
         return trading_config_.market_type == config::MarketType::Spot;
     }
 
+    // Synchronizes USD/USDT-denominated RiskEngine balance from OMS in LIVE_TRADING mode,
+    // or returns the current RiskEngine balance in PAPER_TRADING mode.
+    // Only "USDT" is accepted so non-USD asset quantities cannot corrupt RiskEngine capital.
+    // Thread-safe: serialized against concurrent sync calls without blocking last_balance_error().
+    // On failure, preserves RiskEngine state, records the structured error, and returns it.
+    [[nodiscard]] BalanceResult sync_account_balance(const std::string& asset = "USDT");
+
+    // Returns the most recent balance retrieval error observed by LiveEngine,
+    // or std::nullopt if no error has occurred since construction or the last successful sync.
+    [[nodiscard]] std::optional<OmsError> last_balance_error() const;
+
 private:
+    friend struct detail::LiveEngineTestAccess;
+
     void process_ticks_loop();
     void handle_tick(const data::MarketTick& tick);
     void recover_positions();
+    void apply_paper_balance_delta(double delta);
+    void record_balance_error(const OmsError& error);
+    void clear_balance_error();
 
     data::BinanceStreamer& streamer_;
     alpha::AlphaEngine& alpha_engine_;
@@ -279,10 +301,32 @@ private:
     double default_tp_pct_{0.030};       // 3.0% Take-Profit
     double default_trailing_pct_{0.010}; // 1.0% Trailing Stop
 
+    mutable std::mutex balance_sync_mutex_;
+    mutable std::mutex balance_error_mutex_;
+    std::optional<OmsError> last_balance_error_;
+
     std::atomic<bool> is_running_{false};
     std::atomic<uint64_t> ticks_processed_{0};
     std::thread worker_thread_;
 };
+
+namespace detail {
+
+struct LiveEngineTestAccess {
+    static void handle_tick(LiveEngine& engine, const data::MarketTick& tick) {
+        engine.handle_tick(tick);
+    }
+
+    static BracketOrderManager& bracket_manager(LiveEngine& engine) noexcept {
+        return engine.bracket_manager_;
+    }
+
+    static void apply_paper_balance_delta(LiveEngine& engine, double delta) {
+        engine.apply_paper_balance_delta(delta);
+    }
+};
+
+} // namespace detail
 
 } // namespace QuantXCore::execution
 

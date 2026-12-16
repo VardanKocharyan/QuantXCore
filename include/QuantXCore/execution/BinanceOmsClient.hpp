@@ -8,7 +8,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <nlohmann/json.hpp>
 
@@ -16,6 +18,122 @@
 #include "QuantXCore/config/TradingConfig.hpp"
 
 namespace quantxcore::execution {
+
+/// Machine-readable error classification for OMS REST requests and payload parsing.
+enum class OmsErrorCode {
+    TlsError,           ///< TLS configuration, handshake, certificate, or hostname verification failure
+    NetworkError,       ///< DNS resolution, TCP connect, or transport I/O failure
+    HttpError,          ///< Non-200 HTTP status returned by the exchange
+    JsonParseError,     ///< Response body is empty or not valid JSON
+    SchemaError,        ///< Valid JSON, but missing required fields, wrong types, or invalid structure
+    AssetNotFound,      ///< Valid balances payload, but requested asset is absent
+    NumericParseError,  ///< Malformed numeric text, trailing characters, overflow/underflow, NaN, or infinity
+    ValidationError,    ///< Validly parsed values violating semantic constraints (e.g. negative balance or invalid asset)
+};
+
+[[nodiscard]] constexpr std::string_view to_string(OmsErrorCode code) noexcept {
+    switch (code) {
+        case OmsErrorCode::TlsError:
+            return "TlsError";
+        case OmsErrorCode::NetworkError:
+            return "NetworkError";
+        case OmsErrorCode::HttpError:
+            return "HttpError";
+        case OmsErrorCode::JsonParseError:
+            return "JsonParseError";
+        case OmsErrorCode::SchemaError:
+            return "SchemaError";
+        case OmsErrorCode::AssetNotFound:
+            return "AssetNotFound";
+        case OmsErrorCode::NumericParseError:
+            return "NumericParseError";
+        case OmsErrorCode::ValidationError:
+            return "ValidationError";
+    }
+    return "Unknown";
+}
+
+/// Structured error returned by BinanceOmsClient balance operations and parsers.
+struct OmsError {
+    OmsErrorCode code{OmsErrorCode::NetworkError};
+    std::string message;
+    std::optional<unsigned int> http_status{std::nullopt};
+    std::optional<std::int64_t> exchange_code{std::nullopt};
+    std::optional<std::string> field{std::nullopt};
+
+    [[nodiscard]] bool operator==(const OmsError&) const = default;
+};
+
+/// Atomic result type holding either a parsed value `T` or a structured `OmsError`.
+template <typename T>
+    requires(!std::same_as<std::remove_cvref_t<T>, OmsError>)
+class OmsResult {
+public:
+    [[nodiscard]] static OmsResult success(T value) {
+        return OmsResult(std::in_place_type<T>, std::move(value));
+    }
+
+    [[nodiscard]] static OmsResult failure(OmsError error) {
+        return OmsResult(std::in_place_type<OmsError>, std::move(error));
+    }
+
+    [[nodiscard]] bool ok() const noexcept {
+        return std::holds_alternative<T>(storage_);
+    }
+
+    [[nodiscard]] bool has_error() const noexcept {
+        return std::holds_alternative<OmsError>(storage_);
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return ok();
+    }
+
+    [[nodiscard]] const T& value() const& {
+        return std::get<T>(storage_);
+    }
+
+    [[nodiscard]] T& value() & {
+        return std::get<T>(storage_);
+    }
+
+    [[nodiscard]] T&& value() && {
+        return std::get<T>(std::move(storage_));
+    }
+
+    [[nodiscard]] const OmsError& error() const& {
+        return std::get<OmsError>(storage_);
+    }
+
+    [[nodiscard]] OmsError& error() & {
+        return std::get<OmsError>(storage_);
+    }
+
+    [[nodiscard]] OmsError&& error() && {
+        return std::get<OmsError>(std::move(storage_));
+    }
+
+private:
+    template <typename U, typename... Args>
+    explicit OmsResult(std::in_place_type_t<U> tag, Args&&... args)
+        : storage_(tag, std::forward<Args>(args)...) {}
+
+    std::variant<T, OmsError> storage_;
+};
+
+using BalanceResult = OmsResult<double>;
+
+/// Atomically parses and validates a Binance Spot account payload JSON object
+/// for the requested asset's free balance. Never collapses errors to 0.0.
+[[nodiscard]] BalanceResult parse_account_balance(
+    const nlohmann::json& data,
+    std::string_view asset = "USDT");
+
+/// Atomically parses and validates a raw Binance Spot account JSON response string
+/// for the requested asset's free balance. Never collapses errors to 0.0.
+[[nodiscard]] BalanceResult parse_account_balance_json(
+    std::string_view payload,
+    std::string_view asset = "USDT");
 
 enum class OrderSide { BUY, SELL };
 enum class OrderType { LIMIT, MARKET };
@@ -105,8 +223,9 @@ public:
     // Query Order Status (GET /api/v3/order)
     OrderResponse query_order(const std::string& symbol, int64_t order_id);
 
-    // Get Account Balance (GET /api/v3/account) -> Returns USDT free balance
-    double get_account_balance(const std::string& asset = "USDT");
+    // Get Account Balance (GET /api/v3/account) -> Returns requested asset free balance
+    // or a structured OmsError on transport, HTTP, JSON, schema, numeric, or validation failure.
+    [[nodiscard]] BalanceResult get_account_balance(const std::string& asset = "USDT");
 
     [[nodiscard]] std::optional<QuantXCore::config::TradingConfig> trading_config() const noexcept;
 

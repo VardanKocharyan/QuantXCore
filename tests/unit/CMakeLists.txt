@@ -20,6 +20,7 @@ add_executable(quantxcore_unit_tests
     binance_streamer_test.cpp
     orderbook_test.cpp
     binance_oms_test.cpp
+    binance_oms_balance_test.cpp
     binance_oms_tls_test.cpp
     performance_analytics_test.cpp
     live_engine_test.cpp

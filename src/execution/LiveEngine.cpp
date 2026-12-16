@@ -1,4 +1,5 @@
 #include "QuantXCore/execution/LiveEngine.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -152,6 +153,86 @@ LiveEngine::~LiveEngine() {
     stop();
 }
 
+BalanceResult LiveEngine::sync_account_balance(const std::string& asset) {
+    std::lock_guard<std::mutex> sync_lock(balance_sync_mutex_);
+
+    if (asset != "USDT") {
+        OmsError err{
+            OmsErrorCode::ValidationError,
+            "LiveEngine RiskEngine capital is USDT-denominated; only 'USDT' is supported for balance sync",
+            std::nullopt,
+            std::nullopt,
+            "asset",
+        };
+        record_balance_error(err);
+        return BalanceResult::failure(std::move(err));
+    }
+
+    if (mode_ != LiveEngineMode::LIVE_TRADING || !oms_) {
+        return BalanceResult::success(risk_engine_.account_state().balance);
+    }
+
+    const auto res = oms_->get_account_balance(asset);
+    if (!res.ok()) {
+        record_balance_error(res.error());
+        return res;
+    }
+
+    if (!risk_engine_.update_balance(res.value())) {
+        OmsError err{
+            OmsErrorCode::ValidationError,
+            "RiskEngine rejected invalid balance value",
+            std::nullopt,
+            std::nullopt,
+            "balance",
+        };
+        record_balance_error(err);
+        return BalanceResult::failure(std::move(err));
+    }
+
+    clear_balance_error();
+    return res;
+}
+
+void LiveEngine::apply_paper_balance_delta(double delta) {
+    if (!std::isfinite(delta)) {
+        std::cerr << Color::RED
+                  << "[PAPER ERROR] Non-finite balance delta rejected; preserving RiskEngine balance."
+                  << Color::RESET << std::endl;
+        return;
+    }
+    const double old_bal = risk_engine_.account_state().balance;
+    if (!std::isfinite(old_bal)) {
+        return;
+    }
+    const double candidate = old_bal + delta;
+    if (!std::isfinite(candidate)) {
+        std::cerr << Color::RED
+                  << "[PAPER ERROR] Non-finite resulting paper balance rejected; preserving RiskEngine balance."
+                  << Color::RESET << std::endl;
+        return;
+    }
+    // Clamp depleted paper capital at 0.0 so losses/fees exceeding remaining balance
+    // never leave phantom pre-loss capital in RiskEngine.
+    const double clamped = std::max(0.0, candidate);
+    (void)risk_engine_.update_balance(clamped);
+}
+
+std::optional<OmsError> LiveEngine::last_balance_error() const {
+    std::lock_guard<std::mutex> lock(balance_error_mutex_);
+    return last_balance_error_;
+}
+
+void LiveEngine::record_balance_error(const OmsError& error) {
+    std::lock_guard<std::mutex> lock(balance_error_mutex_);
+    last_balance_error_ = error;
+}
+
+void LiveEngine::clear_balance_error() {
+    std::lock_guard<std::mutex> lock(balance_error_mutex_);
+    last_balance_error_.reset();
+}
+
 void LiveEngine::start() {
     if (is_running_.exchange(true)) {
         return;
@@ -273,9 +354,16 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
 
     // 2. Periodic Dashboard
     if (count % 200 == 0) {
-        double current_bal = (mode_ == LiveEngineMode::LIVE_TRADING && oms_)
-                              ? oms_->get_account_balance("USDT")
-                              : risk_engine_.account_state().balance;
+        std::string balance_display;
+        const auto bal_res = sync_account_balance("USDT");
+        if (bal_res.ok()) {
+            balance_display = "$" + fmt_val(bal_res.value(), 2) + " USDT";
+        } else {
+            std::cerr << Color::RED << "[OMS ERROR] Dashboard balance sync failed ("
+                      << quantxcore::execution::to_string(bal_res.error().code) << "): "
+                      << bal_res.error().message << Color::RESET << std::endl;
+            balance_display = "UNAVAILABLE";
+        }
         auto acc_state = risk_engine_.account_state();
 
         std::cout << "\n" << Color::BLUE << "┌──────────────────────────────────────────────────────────────────────┐\n"
@@ -283,7 +371,7 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
                   << "├──────────────────────────────────────────────────────────────────────┤\n"
                   << "│ " << Color::RESET << "Mode: " << (mode_ == LiveEngineMode::LIVE_TRADING ? Color::GREEN + std::string("LIVE TRADING") : Color::YELLOW + std::string("PAPER TRADING")) << Color::RESET
                   << " | Market: " << (is_spot_mode() ? Color::CYAN + std::string("SPOT") : Color::MAGENTA + std::string("FUTURES")) << Color::RESET
-                  << " | Balance: " << Color::GREEN << Color::BOLD << "$" << fmt_val(current_bal, 2) << " USDT" << Color::RESET << "\n"
+                  << " | Balance: " << Color::GREEN << Color::BOLD << balance_display << Color::RESET << "\n"
                   << "│ " << Color::RESET << "Active Pos: " << Color::CYAN << acc_state.open_positions_count << Color::RESET
                   << " | Processed Ticks: " << Color::WHITE << count << Color::RESET
                   << " | Last Price: " << Color::YELLOW << "$" << fmt_val(tick.price, 2) << Color::RESET << Color::BLUE << " │\n"
@@ -304,6 +392,7 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
         double net_pnl = gross_pnl - exit_fee;
 
         bool exit_confirmed = (mode_ != LiveEngineMode::LIVE_TRADING);
+        std::optional<double> post_exit_balance;
 
         if (mode_ == LiveEngineMode::LIVE_TRADING && oms_) {
             OrderRequest oms_req;
@@ -318,19 +407,26 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
                           << " -- Preserving position state." << Color::RESET << std::endl;
                 exit_confirmed = false;
             } else {
-                double updated_bal = oms_->get_account_balance("USDT");
-                risk_engine_.update_balance(updated_bal);
+                const auto bal_res = sync_account_balance("USDT");
+                if (bal_res.ok()) {
+                    post_exit_balance = bal_res.value();
+                } else {
+                    std::cerr << Color::RED << "[OMS ERROR] Post-exit balance sync failed ("
+                              << quantxcore::execution::to_string(bal_res.error().code) << "): "
+                              << bal_res.error().message
+                              << " -- Preserving last known RiskEngine balance." << Color::RESET << std::endl;
+                }
                 exit_confirmed = true;
             }
         } else if (mode_ == LiveEngineMode::PAPER_TRADING) {
-            double old_bal = risk_engine_.account_state().balance;
-            risk_engine_.update_balance(old_bal + net_pnl);
+            apply_paper_balance_delta(net_pnl);
+            post_exit_balance = risk_engine_.account_state().balance;
         }
 
         if (exit_confirmed) {
-            double current_balance = (mode_ == LiveEngineMode::LIVE_TRADING && oms_)
-                                      ? oms_->get_account_balance("USDT")
-                                      : risk_engine_.account_state().balance;
+            const std::string balance_display = post_exit_balance.has_value()
+                ? ("$" + fmt_val(*post_exit_balance, 2) + " USDT")
+                : "UNAVAILABLE";
 
             std::string trig_type_str = (trigger.type == TriggerType::STOP_LOSS ? "STOP_LOSS" :
                                         trigger.type == TriggerType::TAKE_PROFIT ? "TAKE_PROFIT" : "TRAILING_STOP");
@@ -342,7 +438,7 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
                       << Color::BOLD << " Closed Quantity   : " << fmt_val(qty, 6) << "\n"
                       << Color::BOLD << " Exit Fee (0.1%)   : " << Color::RED << "-$" << fmt_val(exit_fee, 4) << Color::RESET << "\n"
                       << Color::BOLD << " Net Realized PnL  : " << (net_pnl >= 0 ? Color::GREEN : Color::RED) << "$" << fmt_val(net_pnl, 2) << Color::RESET << "\n"
-                      << Color::BOLD << " Current Balance   : " << Color::GREEN << "$" << fmt_val(current_balance, 2) << " USDT" << Color::RESET << "\n"
+                      << Color::BOLD << " Current Balance   : " << Color::GREEN << balance_display << Color::RESET << "\n"
                       << Color::DIM << "----------------------------------------------------------------------" << Color::RESET << std::endl;
 
             if (db_manager_) {
@@ -382,6 +478,7 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
         double net_pnl = gross_pnl - exit_fee;
 
         bool exit_confirmed = (mode_ != LiveEngineMode::LIVE_TRADING);
+        std::optional<double> post_exit_balance;
 
         if (mode_ == LiveEngineMode::LIVE_TRADING && oms_) {
             OrderRequest oms_req;
@@ -396,26 +493,33 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
                           << " -- Preserving position state." << Color::RESET << std::endl;
                 exit_confirmed = false;
             } else {
-                double updated_bal = oms_->get_account_balance("USDT");
-                risk_engine_.update_balance(updated_bal);
+                const auto bal_res = sync_account_balance("USDT");
+                if (bal_res.ok()) {
+                    post_exit_balance = bal_res.value();
+                } else {
+                    std::cerr << Color::RED << "[OMS ERROR] Post-exit balance sync failed ("
+                              << quantxcore::execution::to_string(bal_res.error().code) << "): "
+                              << bal_res.error().message
+                              << " -- Preserving last known RiskEngine balance." << Color::RESET << std::endl;
+                }
                 exit_confirmed = true;
             }
         } else if (mode_ == LiveEngineMode::PAPER_TRADING) {
-            double old_bal = risk_engine_.account_state().balance;
-            risk_engine_.update_balance(old_bal + net_pnl);
+            apply_paper_balance_delta(net_pnl);
+            post_exit_balance = risk_engine_.account_state().balance;
         }
 
         if (exit_confirmed) {
-            double current_balance = (mode_ == LiveEngineMode::LIVE_TRADING && oms_)
-                                      ? oms_->get_account_balance("USDT")
-                                      : risk_engine_.account_state().balance;
+            const std::string balance_display = post_exit_balance.has_value()
+                ? ("$" + fmt_val(*post_exit_balance, 2) + " USDT")
+                : "UNAVAILABLE";
 
             std::cout << "\n" << Color::BG_YELLOW_BLACK << " [TRADE CLOSED] RISK ENGINE TRAILING EXIT " << Color::RESET << "\n"
                       << Color::BOLD << " Symbol            : " << Color::CYAN << exit_req->symbol << Color::RESET << "\n"
                       << Color::BOLD << " Exit Price        : " << Color::YELLOW << "$" << fmt_val(exit_price, 2) << Color::RESET << "\n"
                       << Color::BOLD << " Exit Quantity     : " << fmt_val(qty, 6) << "\n"
                       << Color::BOLD << " Net Realized PnL  : " << (net_pnl >= 0 ? Color::GREEN : Color::RED) << "$" << fmt_val(net_pnl, 2) << Color::RESET << "\n"
-                      << Color::BOLD << " Current Balance   : " << Color::GREEN << "$" << fmt_val(current_balance, 2) << " USDT" << Color::RESET << "\n"
+                      << Color::BOLD << " Current Balance   : " << Color::GREEN << balance_display << Color::RESET << "\n"
                       << Color::BOLD << " Reason/Strategy   : " << Color::MAGENTA << exit_req->strategy_name << Color::RESET << "\n"
                       << Color::DIM << "----------------------------------------------------------------------" << Color::RESET << std::endl;
 
@@ -474,6 +578,7 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
                     double net_pnl = gross_pnl - exit_fee;
 
                     bool spot_exit_confirmed = (mode_ != LiveEngineMode::LIVE_TRADING);
+                    std::optional<double> post_exit_balance;
 
                     if (mode_ == LiveEngineMode::LIVE_TRADING && oms_) {
                         OrderRequest oms_req;
@@ -484,16 +589,23 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
 
                         auto res = oms_->place_order(oms_req);
                         if (res.success) {
-                            double updated_bal = oms_->get_account_balance("USDT");
-                            risk_engine_.update_balance(updated_bal);
+                            const auto bal_res = sync_account_balance("USDT");
+                            if (bal_res.ok()) {
+                                post_exit_balance = bal_res.value();
+                            } else {
+                                std::cerr << Color::RED << "[OMS ERROR] Post-exit balance sync failed ("
+                                          << quantxcore::execution::to_string(bal_res.error().code) << "): "
+                                          << bal_res.error().message
+                                          << " -- Preserving last known RiskEngine balance." << Color::RESET << std::endl;
+                            }
                             spot_exit_confirmed = true;
                         } else {
                             std::cerr << Color::RED << "[OMS ERROR] Spot signal exit failed for " << tick.symbol
                                       << ": " << res.raw_response << Color::RESET << std::endl;
                         }
                     } else if (mode_ == LiveEngineMode::PAPER_TRADING) {
-                        double old_bal = risk_engine_.account_state().balance;
-                        risk_engine_.update_balance(old_bal + net_pnl);
+                        apply_paper_balance_delta(net_pnl);
+                        post_exit_balance = risk_engine_.account_state().balance;
                     }
 
                     if (spot_exit_confirmed) {
@@ -516,11 +628,15 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
                             db_manager_->save_trade(trade);
                         }
 
+                        const std::string balance_display = post_exit_balance.has_value()
+                            ? ("$" + fmt_val(*post_exit_balance, 2) + " USDT")
+                            : "UNAVAILABLE";
+
                         std::cout << "\n" << Color::BG_YELLOW_BLACK << " [SPOT SIGNAL EXIT] CLOSED POSITION ON STRATEGY SELL " << Color::RESET << "\n"
                             << Color::BOLD << " Symbol            : " << Color::CYAN << tick.symbol << Color::RESET << "\n"
                             << Color::BOLD << " Exit Price        : $" << fmt_val(tick.price, 2) << "\n"
                             << Color::BOLD << " Realized PnL      : " << (net_pnl >= 0 ? Color::GREEN : Color::RED) << "$" << fmt_val(net_pnl, 2) << Color::RESET << "\n"
-                            << Color::BOLD << " New Balance       : $" << fmt_val(risk_engine_.account_state().balance, 2) << " USDT\n"
+                            << Color::BOLD << " New Balance       : " << balance_display << "\n"
                             << Color::DIM << "----------------------------------------------------------------------" << Color::RESET << std::endl;
                     }
                 }
@@ -528,11 +644,15 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
             }
         }
 
-        // Live Balance Sync
+        // Live Balance Sync (fail closed on error so entry orders never use stale or fabricated capital)
         if (mode_ == LiveEngineMode::LIVE_TRADING && oms_) {
-            double live_bal = oms_->get_account_balance("USDT");
-            if (live_bal > 0.0) {
-                risk_engine_.update_balance(live_bal);
+            const auto balance_res = sync_account_balance("USDT");
+            if (!balance_res.ok()) {
+                std::cerr << Color::RED << "[OMS ERROR] Pre-entry balance sync failed ("
+                          << quantxcore::execution::to_string(balance_res.error().code) << "): "
+                          << balance_res.error().message
+                          << " -- Skipping entry order." << Color::RESET << std::endl;
+                continue;
             }
         }
 
@@ -544,7 +664,7 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
             double entry_fee = notional_usd * BINANCE_SPOT_FEE_RATE;
 
             if (mode_ == LiveEngineMode::PAPER_TRADING) {
-                risk_engine_.update_balance(cur_balance - entry_fee);
+                apply_paper_balance_delta(-entry_fee);
                 cur_balance = risk_engine_.account_state().balance;
             }
 
@@ -577,8 +697,13 @@ void LiveEngine::handle_tick(const data::MarketTick& tick) {
                     std::cerr << Color::RED << "[OMS ERROR] Order execution failed on Binance: " << res.raw_response << Color::RESET << std::endl;
                     continue;
                 } else {
-                    double new_bal = oms_->get_account_balance("USDT");
-                    risk_engine_.update_balance(new_bal);
+                    const auto bal_res = sync_account_balance("USDT");
+                    if (!bal_res.ok()) {
+                        std::cerr << Color::RED << "[OMS ERROR] Post-entry balance sync failed ("
+                                  << quantxcore::execution::to_string(bal_res.error().code) << "): "
+                                  << bal_res.error().message
+                                  << " -- Preserving last known RiskEngine balance." << Color::RESET << std::endl;
+                    }
                 }
             }
 
