@@ -233,10 +233,21 @@ constexpr std::size_t kMaxErrorBodySnippetBytes = 256;
     return RestErrorCode::NetworkError;
 }
 
-[[nodiscard]] RestError make_http_error(unsigned int status, std::string_view body) {
+[[nodiscard]] RestError make_http_error(
+    unsigned int status,
+    std::string_view body,
+    std::optional<QuantXCore::utils::HttpErrorCategory> category,
+    std::optional<std::chrono::milliseconds> retry_after,
+    std::optional<QuantXCore::utils::RateLimitInfo> rate_limit,
+    std::uint32_t attempts,
+    bool retry_after_exceeded_max) {
     RestError err;
     err.code = RestErrorCode::HttpError;
     err.http_status = status;
+    err.http_category = category.value_or(QuantXCore::utils::classify_http_status(status));
+    err.retry_after = retry_after;
+    err.rate_limit = std::move(rate_limit);
+    err.attempts = attempts;
 
     std::string detail;
     if (!body.empty()) {
@@ -276,6 +287,10 @@ constexpr std::size_t kMaxErrorBodySnippetBytes = 256;
     }
     if (!detail.empty()) {
         err.message += ": " + detail;
+    }
+    if (retry_after_exceeded_max && err.retry_after.has_value()) {
+        err.message += "; Retry-After " + std::to_string(err.retry_after->count()) +
+                       "ms exceeds configured max_retry_after";
     }
     return err;
 }
@@ -428,8 +443,12 @@ DepthSnapshotResult parse_depth_snapshot_json(
 class BinanceRestClient::Impl {
 public:
     explicit Impl(QuantXCore::config::TradingConfig config,
-                  QuantXCore::utils::HttpTimeoutConfig timeouts = {})
-        : Impl(config, QuantXCore::config::resolve_binance_endpoints(config), timeouts) {}
+                  QuantXCore::utils::HttpTimeoutConfig timeouts = {},
+                  QuantXCore::utils::HttpRetryPolicy retry_policy = {})
+        : Impl(config,
+               QuantXCore::config::resolve_binance_endpoints(config),
+               timeouts,
+               retry_policy) {}
 
     Impl(QuantXCore::config::TradingConfig config,
          detail::RestClientConnectionOverride override_opts)
@@ -440,7 +459,8 @@ public:
     Impl(std::string host,
          std::string port,
          std::string depth_snapshot_path,
-         QuantXCore::utils::HttpTimeoutConfig timeouts = {})
+         QuantXCore::utils::HttpTimeoutConfig timeouts = {},
+         QuantXCore::utils::HttpRetryPolicy retry_policy = {})
         : trading_config_(std::nullopt),
           host_(std::move(host)),
           port_(std::move(port)),
@@ -449,6 +469,7 @@ public:
           connect_port_(port_),
           tls_host_(host_),
           timeouts_(validated_timeouts(timeouts)),
+          retry_policy_(validated_retry_policy(retry_policy)),
           ctx_(QuantXCore::utils::make_client_tls_context()) {}
 
     Impl(std::string host,
@@ -470,6 +491,8 @@ public:
                         : host_),
           timeouts_(validated_timeouts(
               override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
+          retry_policy_(validated_retry_policy(
+              override_opts.retry_policy.value_or(QuantXCore::utils::HttpRetryPolicy{}))),
           test_hooks_{
               override_opts.simulated_dns_delay,
               override_opts.simulated_connect_delay,
@@ -491,37 +514,59 @@ public:
                                                   int limit,
                                                   std::stop_token stop_token) {
         try {
-            QuantXCore::utils::HttpsRequest request;
-            request.method = http::verb::get;
-            request.connect_host = connect_host_;
-            request.connect_port = connect_port_;
-            request.tls_host = tls_host_;
-            request.host_header = host_;
-            // Target URI: <depth_snapshot_path>?symbol=BTCUSDT&limit=1000
-            request.target =
+            const auto current_timeouts = timeouts();
+            const auto current_policy = retry_policy();
+            const std::string target =
                 depth_snapshot_path_ + "?symbol=" + symbol + "&limit=" + std::to_string(limit);
-            request.timeouts = timeouts();
-            request.test_hooks = test_hooks_;
 
-            const auto transport_result = QuantXCore::utils::execute_https_request(
-                ctx_, request, std::move(stop_token), &cancellation_registry_, &dns_resolver_);
+            auto make_request = [this, &target, current_timeouts]() {
+                QuantXCore::utils::HttpsRequest request;
+                request.method = http::verb::get;
+                request.connect_host = connect_host_;
+                request.connect_port = connect_port_;
+                request.tls_host = tls_host_;
+                request.host_header = host_;
+                request.target = target;
+                request.timeouts = current_timeouts;
+                request.test_hooks = test_hooks_;
+                return request;
+            };
 
-            if (const auto* err = std::get_if<QuantXCore::utils::HttpsError>(&transport_result)) {
-                return DepthSnapshotResult::failure(RestError{
-                    map_transport_error_code(err->code),
-                    err->message,
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
+            auto outcome = QuantXCore::utils::execute_https_with_retry(
+                ctx_,
+                make_request,
+                current_policy,
+                /*retry_eligible=*/true,
+                std::move(stop_token),
+                &cancellation_registry_,
+                &dns_resolver_);
+
+            if (const auto* err = std::get_if<QuantXCore::utils::HttpsError>(&outcome.result)) {
+                RestError rest_err;
+                rest_err.code = map_transport_error_code(err->code);
+                rest_err.message = err->message;
+                rest_err.attempts = outcome.attempts;
+                return DepthSnapshotResult::failure(std::move(rest_err));
             }
 
-            const auto& response = std::get<QuantXCore::utils::HttpsResponse>(transport_result);
+            const auto& response = std::get<QuantXCore::utils::HttpsResponse>(outcome.result);
             if (response.status != static_cast<unsigned int>(http::status::ok)) {
-                return DepthSnapshotResult::failure(make_http_error(response.status, response.body));
+                return DepthSnapshotResult::failure(make_http_error(
+                    response.status,
+                    response.body,
+                    outcome.http_category,
+                    outcome.retry_after,
+                    outcome.rate_limit,
+                    outcome.attempts,
+                    outcome.retry_after_exceeded_max));
             }
 
-            return parse_depth_snapshot_json(response.body, symbol, response.received_time_ms);
+            auto parsed = parse_depth_snapshot_json(response.body, symbol, response.received_time_ms);
+            if (!parsed.ok()) {
+                parsed.error().attempts = outcome.attempts;
+                parsed.error().rate_limit = outcome.rate_limit;
+            }
+            return parsed;
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::exception& e) {
@@ -544,6 +589,17 @@ public:
     [[nodiscard]] QuantXCore::utils::HttpTimeoutConfig timeouts() const {
         std::lock_guard<std::mutex> lock(timeouts_mu_);
         return timeouts_;
+    }
+
+    void set_retry_policy(QuantXCore::utils::HttpRetryPolicy new_policy) {
+        QuantXCore::utils::validate_http_retry_policy(new_policy);
+        std::lock_guard<std::mutex> lock(timeouts_mu_);
+        retry_policy_ = new_policy;
+    }
+
+    [[nodiscard]] QuantXCore::utils::HttpRetryPolicy retry_policy() const {
+        std::lock_guard<std::mutex> lock(timeouts_mu_);
+        return retry_policy_;
     }
 
     void cancel_all() noexcept {
@@ -569,9 +625,16 @@ private:
         return cfg;
     }
 
+    static QuantXCore::utils::HttpRetryPolicy validated_retry_policy(
+        QuantXCore::utils::HttpRetryPolicy policy) {
+        QuantXCore::utils::validate_http_retry_policy(policy);
+        return policy;
+    }
+
     Impl(QuantXCore::config::TradingConfig config,
          const QuantXCore::config::BinanceEndpoints& endpoints,
-         QuantXCore::utils::HttpTimeoutConfig timeouts)
+         QuantXCore::utils::HttpTimeoutConfig timeouts,
+         QuantXCore::utils::HttpRetryPolicy retry_policy)
         : trading_config_(config),
           host_(endpoints.rest.host),
           port_(endpoints.rest.port),
@@ -580,6 +643,7 @@ private:
           connect_port_(port_),
           tls_host_(host_),
           timeouts_(validated_timeouts(timeouts)),
+          retry_policy_(validated_retry_policy(retry_policy)),
           ctx_(QuantXCore::utils::make_client_tls_context()) {}
 
     Impl(QuantXCore::config::TradingConfig config,
@@ -600,6 +664,8 @@ private:
                         : host_),
           timeouts_(validated_timeouts(
               override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
+          retry_policy_(validated_retry_policy(
+              override_opts.retry_policy.value_or(QuantXCore::utils::HttpRetryPolicy{}))),
           test_hooks_{
               override_opts.simulated_dns_delay,
               override_opts.simulated_connect_delay,
@@ -622,6 +688,7 @@ private:
     std::string tls_host_;
     mutable std::mutex timeouts_mu_;
     QuantXCore::utils::HttpTimeoutConfig timeouts_;
+    QuantXCore::utils::HttpRetryPolicy retry_policy_;
     QuantXCore::utils::HttpsTransportTestHooks test_hooks_;
     QuantXCore::utils::HttpCancellationRegistry cancellation_registry_;
     QuantXCore::utils::DnsResolverService dns_resolver_;
@@ -629,15 +696,17 @@ private:
 };
 
 BinanceRestClient::BinanceRestClient(QuantXCore::config::TradingConfig config,
-                                     QuantXCore::utils::HttpTimeoutConfig timeouts)
-    : impl_(std::make_unique<Impl>(config, timeouts)) {}
+                                     QuantXCore::utils::HttpTimeoutConfig timeouts,
+                                     QuantXCore::utils::HttpRetryPolicy retry_policy)
+    : impl_(std::make_unique<Impl>(config, timeouts, retry_policy)) {}
 
 BinanceRestClient::BinanceRestClient(std::string host,
                                      std::string port,
                                      std::string depth_snapshot_path,
-                                     QuantXCore::utils::HttpTimeoutConfig timeouts)
+                                     QuantXCore::utils::HttpTimeoutConfig timeouts,
+                                     QuantXCore::utils::HttpRetryPolicy retry_policy)
     : impl_(std::make_unique<Impl>(
-          std::move(host), std::move(port), std::move(depth_snapshot_path), timeouts)) {}
+          std::move(host), std::move(port), std::move(depth_snapshot_path), timeouts, retry_policy)) {}
 
 BinanceRestClient::BinanceRestClient(TestConstructorTag, std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
@@ -655,6 +724,14 @@ void BinanceRestClient::set_timeouts(QuantXCore::utils::HttpTimeoutConfig timeou
 
 QuantXCore::utils::HttpTimeoutConfig BinanceRestClient::timeouts() const {
     return impl_->timeouts();
+}
+
+void BinanceRestClient::set_retry_policy(QuantXCore::utils::HttpRetryPolicy retry_policy) {
+    impl_->set_retry_policy(retry_policy);
+}
+
+QuantXCore::utils::HttpRetryPolicy BinanceRestClient::retry_policy() const {
+    return impl_->retry_policy();
 }
 
 void BinanceRestClient::cancel_all() noexcept {

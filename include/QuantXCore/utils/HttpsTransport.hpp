@@ -1,6 +1,7 @@
 #ifndef QUANTXCORE_UTILS_HTTPS_TRANSPORT_HPP
 #define QUANTXCORE_UTILS_HTTPS_TRANSPORT_HPP
 
+#include "QuantXCore/utils/HttpRetryPolicy.hpp"
 #include "QuantXCore/utils/HttpTimeoutConfig.hpp"
 #include "QuantXCore/utils/TlsUtils.hpp"
 
@@ -25,6 +26,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -81,7 +83,25 @@ struct HttpsResponse {
     unsigned int status{0};
     std::string body;
     std::int64_t received_time_ms{0};
+    std::vector<std::pair<std::string, std::string>> headers{};
 };
+
+/// Returns true iff a transport-level `HttpsError` is eligible for retry on read-only requests.
+/// Never retries Init-phase failures, TLS errors, or cancellations.
+[[nodiscard]] constexpr bool is_retryable_transport_error(const HttpsError& err) noexcept {
+    if (err.phase == HttpRequestPhase::Init) {
+        return false;
+    }
+    switch (err.code) {
+        case HttpsErrorCode::TimeoutError:
+        case HttpsErrorCode::NetworkError:
+            return true;
+        case HttpsErrorCode::CancelledError:
+        case HttpsErrorCode::TlsError:
+            return false;
+    }
+    return false;
+}
 
 /// Signature for pluggable synchronous DNS resolution executed inside `DnsResolverService` workers.
 using DnsResolveFn = std::function<boost::system::error_code(
@@ -474,26 +494,84 @@ private:
     std::function<void()> on_io_thread_cancel_;
 };
 
+/// Operation-scoped cancellation state shared across all HTTP attempts and retry delays
+/// of a single logical request.
+class OperationCancelState {
+public:
+    void request_cancel() noexcept {
+        std::shared_ptr<CancelSlot> slot_to_cancel;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            cancelled_.store(true, std::memory_order_release);
+            slot_to_cancel = active_slot_;
+        }
+        cv_.notify_all();
+        if (slot_to_cancel) {
+            slot_to_cancel->request_cancel();
+        }
+    }
+
+    [[nodiscard]] bool is_cancelled() const noexcept {
+        return cancelled_.load(std::memory_order_acquire);
+    }
+
+    void attach_slot(std::shared_ptr<CancelSlot> slot) noexcept {
+        bool already_cancelled = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            active_slot_ = slot;
+            already_cancelled = cancelled_.load(std::memory_order_acquire);
+        }
+        if (already_cancelled && slot) {
+            slot->request_cancel();
+        }
+    }
+
+    void detach_slot() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        active_slot_.reset();
+    }
+
+    /// Waits up to `delay`, waking immediately if cancelled.
+    /// Returns true iff the full delay elapsed without cancellation.
+    [[nodiscard]] bool wait_for(std::chrono::milliseconds delay) noexcept {
+        if (delay <= std::chrono::milliseconds::zero()) {
+            return !is_cancelled();
+        }
+        std::unique_lock<std::mutex> lock(mu_);
+        const bool was_cancelled = cv_.wait_for(
+            lock, delay, [this] { return cancelled_.load(std::memory_order_acquire); });
+        return !was_cancelled;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::atomic<bool> cancelled_{false};
+    std::shared_ptr<CancelSlot> active_slot_;
+};
+
 } // namespace detail
 
-/// Thread-safe registry of currently in-flight HTTPS requests for a client instance.
+/// Thread-safe registry of currently in-flight HTTPS operations for a client instance.
 ///
-/// Calling `cancel_all()` cancels all currently active requests without affecting
-/// subsequent requests started after `cancel_all()` returns.
+/// Calling `cancel_all()` cancels all currently active operations (both in-flight attempts
+/// and retry delays) without affecting subsequent operations started after `cancel_all()` returns.
 class HttpCancellationRegistry {
 public:
     class Registration {
     public:
-        Registration(HttpCancellationRegistry* registry, std::shared_ptr<detail::CancelSlot> slot)
-            : registry_(registry), slot_(std::move(slot)) {
-            if (registry_ != nullptr && slot_ != nullptr) {
-                registry_->add(slot_);
+        Registration(HttpCancellationRegistry* registry,
+                     std::shared_ptr<detail::OperationCancelState> state)
+            : registry_(registry), state_(std::move(state)) {
+            if (registry_ != nullptr && state_ != nullptr) {
+                registry_->add(state_);
             }
         }
 
         ~Registration() {
-            if (registry_ != nullptr && slot_ != nullptr) {
-                registry_->remove(slot_);
+            if (registry_ != nullptr && state_ != nullptr) {
+                registry_->remove(state_);
             }
         }
 
@@ -502,38 +580,89 @@ public:
 
     private:
         HttpCancellationRegistry* registry_{nullptr};
-        std::shared_ptr<detail::CancelSlot> slot_;
+        std::shared_ptr<detail::OperationCancelState> state_;
     };
 
     void cancel_all() noexcept {
-        std::vector<std::shared_ptr<detail::CancelSlot>> snapshot;
+        std::vector<std::shared_ptr<detail::OperationCancelState>> snapshot;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            snapshot = active_slots_;
+            snapshot = active_states_;
         }
-        for (const auto& slot : snapshot) {
-            if (slot) {
-                slot->request_cancel();
+        for (const auto& state : snapshot) {
+            if (state) {
+                state->request_cancel();
             }
         }
     }
 
 private:
-    void add(const std::shared_ptr<detail::CancelSlot>& slot) {
+    void add(const std::shared_ptr<detail::OperationCancelState>& state) {
         std::lock_guard<std::mutex> lock(mu_);
-        active_slots_.push_back(slot);
+        active_states_.push_back(state);
     }
 
-    void remove(const std::shared_ptr<detail::CancelSlot>& slot) noexcept {
+    void remove(const std::shared_ptr<detail::OperationCancelState>& state) noexcept {
         std::lock_guard<std::mutex> lock(mu_);
-        active_slots_.erase(
-            std::remove(active_slots_.begin(), active_slots_.end(), slot),
-            active_slots_.end());
+        active_states_.erase(
+            std::remove(active_states_.begin(), active_states_.end(), state),
+            active_states_.end());
     }
 
     std::mutex mu_;
-    std::vector<std::shared_ptr<detail::CancelSlot>> active_slots_;
+    std::vector<std::shared_ptr<detail::OperationCancelState>> active_states_;
 };
+
+namespace detail {
+
+struct StopCancelCallback {
+    std::shared_ptr<OperationCancelState> state;
+
+    void operator()() const noexcept {
+        if (state) {
+            state->request_cancel();
+        }
+    }
+};
+
+/// RAII operation-scoped cancellation registration linking one `OperationCancelState`
+/// to both `HttpCancellationRegistry` and the caller's `std::stop_token` across all
+/// retry attempts and retry delays.
+class OperationCancelScope {
+public:
+    OperationCancelScope(HttpCancellationRegistry* registry, std::stop_token stop_token)
+        : state_(std::make_shared<OperationCancelState>()),
+          registration_(registry, state_),
+          stop_cb_(stop_token, StopCancelCallback{state_}) {
+        if (stop_token.stop_requested()) {
+            state_->request_cancel();
+        }
+    }
+
+    ~OperationCancelScope() = default;
+
+    OperationCancelScope(const OperationCancelScope&) = delete;
+    OperationCancelScope& operator=(const OperationCancelScope&) = delete;
+
+    [[nodiscard]] const std::shared_ptr<OperationCancelState>& state() const noexcept {
+        return state_;
+    }
+
+    [[nodiscard]] bool is_cancelled() const noexcept {
+        return state_->is_cancelled();
+    }
+
+    [[nodiscard]] bool wait_for(std::chrono::milliseconds delay) noexcept {
+        return state_->wait_for(delay);
+    }
+
+private:
+    std::shared_ptr<OperationCancelState> state_;
+    HttpCancellationRegistry::Registration registration_;
+    std::stop_callback<StopCancelCallback> stop_cb_;
+};
+
+} // namespace detail
 
 namespace detail {
 
@@ -968,10 +1097,19 @@ private:
                     return;
                 }
 
+                std::vector<std::pair<std::string, std::string>> response_headers;
+                response_headers.reserve(16);
+                for (const auto& field : http_res_) {
+                    response_headers.emplace_back(
+                        std::string(field.name_string()),
+                        std::string(field.value()));
+                }
+
                 received_response_ = HttpsResponse{
                     http_res_.result_int(),
                     std::move(http_res_.body()),
                     transport_current_epoch_ms(),
+                    std::move(response_headers),
                 };
                 begin_tls_shutdown();
             });
@@ -1017,20 +1155,14 @@ private:
 
 } // namespace detail
 
-/// Executes a single HTTPS request synchronously on a dedicated per-request `io_context`
-/// with bounded per-phase timeouts, bounded async DNS resolution, and thread-safe cancellation.
-///
-/// Lifetime guarantee: all asynchronous handlers (timers, socket, SSL stream, and posted
-/// cancellation/DNS callbacks) finish running on `local_ioc` before this function returns
-/// and before any local I/O objects are destroyed. On exception unwind, `SlotDrainGuard`
-/// aborts the session before draining `local_ioc` so cleanup never blocks for remaining timeouts.
-[[nodiscard]] inline HttpsResult execute_https_request(
+namespace detail {
+
+[[nodiscard]] inline HttpsResult execute_single_https_attempt(
     boost::asio::ssl::context& ssl_ctx,
     const HttpsRequest& request,
-    std::stop_token stop_token = {},
-    HttpCancellationRegistry* registry = nullptr,
+    const std::shared_ptr<OperationCancelState>& cancel_state,
     DnsResolverService* dns_resolver = nullptr) {
-    if (stop_token.stop_requested()) {
+    if (cancel_state != nullptr && cancel_state->is_cancelled()) {
         return HttpsError{
             HttpsErrorCode::CancelledError,
             HttpRequestPhase::Init,
@@ -1053,17 +1185,21 @@ private:
 
     try {
         boost::asio::io_context local_ioc;
-        detail::HttpsSyncSession session(local_ioc, ssl_ctx, request, active_dns_resolver);
+        HttpsSyncSession session(local_ioc, ssl_ctx, request, active_dns_resolver);
 
-        auto cancel_slot = std::make_shared<detail::CancelSlot>(
+        auto cancel_slot = std::make_shared<CancelSlot>(
             local_ioc, [&session] { session.abort_on_io_thread(/*cancelled=*/true); });
         session.attach_cancel_slot(cancel_slot);
 
         struct SlotDrainGuard {
-            std::shared_ptr<detail::CancelSlot> slot;
-            detail::HttpsSyncSession& session;
+            std::shared_ptr<OperationCancelState> op_state;
+            std::shared_ptr<CancelSlot> slot;
+            HttpsSyncSession& session;
             boost::asio::io_context& ioc;
             ~SlotDrainGuard() noexcept {
+                if (op_state) {
+                    op_state->detach_slot();
+                }
                 if (slot) {
                     slot->deactivate();
                 }
@@ -1077,23 +1213,18 @@ private:
             }
         };
 
-        SlotDrainGuard drain_guard{cancel_slot, session, local_ioc};
+        SlotDrainGuard drain_guard{cancel_state, cancel_slot, session, local_ioc};
 
-        {
-            HttpCancellationRegistry::Registration registration(registry, cancel_slot);
-            std::stop_callback stop_cb(
-                stop_token, [cancel_slot] { cancel_slot->request_cancel(); });
-
-            // Re-check after registering the stop callback in case stop was requested concurrently.
-            if (stop_token.stop_requested()) {
-                cancel_slot->request_cancel();
-            }
-
-            session.start();
-            local_ioc.run();
+        if (cancel_state != nullptr) {
+            cancel_state->attach_slot(cancel_slot);
         }
 
-        // stop_cb and registration are destroyed; explicitly deactivate and drain before taking result.
+        session.start();
+        local_ioc.run();
+
+        if (cancel_state != nullptr) {
+            cancel_state->detach_slot();
+        }
         cancel_slot->deactivate();
         local_ioc.restart();
         local_ioc.run();
@@ -1108,6 +1239,259 @@ private:
             std::string("Unexpected HTTPS transport failure: ") + e.what(),
         };
     }
+}
+
+} // namespace detail
+
+/// Executes a single HTTPS request synchronously on a dedicated per-request `io_context`
+/// with bounded per-phase timeouts, bounded async DNS resolution, and thread-safe cancellation.
+///
+/// Lifetime guarantee: all asynchronous handlers (timers, socket, SSL stream, and posted
+/// cancellation/DNS callbacks) finish running on `local_ioc` before this function returns
+/// and before any local I/O objects are destroyed. On exception unwind, `SlotDrainGuard`
+/// aborts the session before draining `local_ioc` so cleanup never blocks for remaining timeouts.
+[[nodiscard]] inline HttpsResult execute_https_request(
+    boost::asio::ssl::context& ssl_ctx,
+    const HttpsRequest& request,
+    std::stop_token stop_token = {},
+    HttpCancellationRegistry* registry = nullptr,
+    DnsResolverService* dns_resolver = nullptr) {
+    detail::OperationCancelScope cancel_scope(registry, std::move(stop_token));
+    return detail::execute_single_https_attempt(
+        ssl_ctx, request, cancel_scope.state(), dns_resolver);
+}
+
+/// Outcome of an HTTPS operation executed through `execute_https_with_retry`.
+struct HttpsExecutionOutcome {
+    HttpsResult result;
+    std::uint32_t attempts{0};
+    std::optional<HttpErrorCategory> http_category{std::nullopt};
+    std::optional<std::chrono::milliseconds> retry_after{std::nullopt};
+    std::optional<RateLimitInfo> rate_limit{std::nullopt};
+    bool retry_after_exceeded_max{false};
+};
+
+/// Executes an HTTPS operation with optional bounded retries under a single operation-scoped
+/// cancellation registration spanning all attempts and cancellable retry delays.
+///
+/// - `make_request()` is invoked once per attempt so signed GET requests can regenerate
+///   fresh timestamps and HMAC-SHA256 signatures on every retry.
+/// - When `retry_eligible` is false (e.g. non-idempotent POST/DELETE order mutations),
+///   at most 1 attempt is ever executed regardless of `policy.max_retries`.
+/// - HTTP 429 responses whose `Retry-After` exceeds `policy.max_retry_after` fail fast
+///   without sleeping or retrying, while preserving the parsed `retry_after` and `rate_limit`.
+template <typename RequestFactory>
+    requires std::invocable<RequestFactory&> &&
+             std::same_as<std::invoke_result_t<RequestFactory&>, HttpsRequest>
+[[nodiscard]] inline HttpsExecutionOutcome execute_https_with_retry(
+    boost::asio::ssl::context& ssl_ctx,
+    RequestFactory&& make_request,
+    const HttpRetryPolicy& policy,
+    bool retry_eligible,
+    std::stop_token stop_token = {},
+    HttpCancellationRegistry* registry = nullptr,
+    DnsResolverService* dns_resolver = nullptr) {
+    detail::OperationCancelScope cancel_scope(registry, std::move(stop_token));
+
+    if (cancel_scope.is_cancelled()) {
+        return HttpsExecutionOutcome{
+            HttpsError{
+                HttpsErrorCode::CancelledError,
+                HttpRequestPhase::Init,
+                "Request cancelled before execution",
+            },
+            0U,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            false,
+        };
+    }
+
+    if (!is_valid_http_retry_policy(policy)) {
+        return HttpsExecutionOutcome{
+            HttpsError{
+                HttpsErrorCode::NetworkError,
+                HttpRequestPhase::Init,
+                "Invalid HTTP retry policy configuration",
+            },
+            0U,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            false,
+        };
+    }
+
+    const std::uint32_t max_attempts = retry_eligible ? (1U + policy.max_retries) : 1U;
+
+    for (std::uint32_t attempt = 0U; attempt < max_attempts; ++attempt) {
+        if (cancel_scope.is_cancelled()) {
+            return HttpsExecutionOutcome{
+                HttpsError{
+                    HttpsErrorCode::CancelledError,
+                    HttpRequestPhase::Init,
+                    "Request cancelled before retry attempt",
+                },
+                attempt,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                false,
+            };
+        }
+
+        const HttpsRequest request = make_request();
+        HttpsResult attempt_result = detail::execute_single_https_attempt(
+            ssl_ctx, request, cancel_scope.state(), dns_resolver);
+        const std::uint32_t attempts_done = attempt + 1U;
+        const bool has_remaining_retries = attempts_done < max_attempts;
+
+        if (auto* err = std::get_if<HttpsError>(&attempt_result)) {
+            if (cancel_scope.is_cancelled()) {
+                if (err->code == HttpsErrorCode::CancelledError) {
+                    return HttpsExecutionOutcome{
+                        std::move(*err),
+                        attempts_done,
+                        std::nullopt,
+                        std::nullopt,
+                        std::nullopt,
+                        false,
+                    };
+                }
+                return HttpsExecutionOutcome{
+                    HttpsError{
+                        HttpsErrorCode::CancelledError,
+                        err->phase,
+                        "Request cancelled",
+                    },
+                    attempts_done,
+                    std::nullopt,
+                    std::nullopt,
+                    std::nullopt,
+                    false,
+                };
+            }
+
+            if (has_remaining_retries && is_retryable_transport_error(*err)) {
+                const auto delay = compute_retry_delay(
+                    policy, attempt, std::nullopt, sample_retry_jitter_unit());
+                if (!cancel_scope.wait_for(delay)) {
+                    return HttpsExecutionOutcome{
+                        HttpsError{
+                            HttpsErrorCode::CancelledError,
+                            HttpRequestPhase::Init,
+                            "Retry delay cancelled",
+                        },
+                        attempts_done,
+                        std::nullopt,
+                        std::nullopt,
+                        std::nullopt,
+                        false,
+                    };
+                }
+                continue;
+            }
+
+            return HttpsExecutionOutcome{
+                std::move(*err),
+                attempts_done,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                false,
+            };
+        }
+
+        auto& response = std::get<HttpsResponse>(attempt_result);
+        const auto rate_limit = parse_binance_rate_limit_headers(response.headers);
+        const auto retry_after = parse_retry_after_header(response.headers);
+
+        if (response.status == static_cast<unsigned int>(boost::beast::http::status::ok)) {
+            return HttpsExecutionOutcome{
+                std::move(response),
+                attempts_done,
+                std::nullopt,
+                retry_after,
+                rate_limit,
+                false,
+            };
+        }
+
+        if (cancel_scope.is_cancelled()) {
+            return HttpsExecutionOutcome{
+                HttpsError{
+                    HttpsErrorCode::CancelledError,
+                    HttpRequestPhase::TlsShutdown,
+                    "Request cancelled",
+                },
+                attempts_done,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                false,
+            };
+        }
+
+        const HttpErrorCategory category = classify_http_status(response.status);
+        if (has_remaining_retries &&
+            category == HttpErrorCategory::RateLimited &&
+            retry_after.has_value() &&
+            *retry_after > policy.max_retry_after) {
+            return HttpsExecutionOutcome{
+                std::move(response),
+                attempts_done,
+                category,
+                retry_after,
+                rate_limit,
+                /*retry_after_exceeded_max=*/true,
+            };
+        }
+
+        if (has_remaining_retries && is_retryable_http_status(response.status)) {
+            const std::optional<std::chrono::milliseconds> delay_retry_after =
+                (category == HttpErrorCategory::RateLimited) ? retry_after : std::nullopt;
+            const auto delay = compute_retry_delay(
+                policy, attempt, delay_retry_after, sample_retry_jitter_unit());
+            if (!cancel_scope.wait_for(delay)) {
+                return HttpsExecutionOutcome{
+                    HttpsError{
+                        HttpsErrorCode::CancelledError,
+                        HttpRequestPhase::Init,
+                        "Retry delay cancelled",
+                    },
+                    attempts_done,
+                    std::nullopt,
+                    std::nullopt,
+                    std::nullopt,
+                    false,
+                };
+            }
+            continue;
+        }
+
+        return HttpsExecutionOutcome{
+            std::move(response),
+            attempts_done,
+            category,
+            retry_after,
+            rate_limit,
+            false,
+        };
+    }
+
+    return HttpsExecutionOutcome{
+        HttpsError{
+            HttpsErrorCode::NetworkError,
+            HttpRequestPhase::Init,
+            "HTTPS retry loop exited unexpectedly",
+        },
+        0U,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        false,
+    };
 }
 
 } // namespace QuantXCore::utils

@@ -148,10 +148,21 @@ std::string format_double(double val, int precision = 8) {
     return OmsErrorCode::NetworkError;
 }
 
-[[nodiscard]] OmsError make_http_error(unsigned int status, std::string_view body) {
+[[nodiscard]] OmsError make_http_error(
+    unsigned int status,
+    std::string_view body,
+    std::optional<QuantXCore::utils::HttpErrorCategory> category,
+    std::optional<std::chrono::milliseconds> retry_after,
+    std::optional<QuantXCore::utils::RateLimitInfo> rate_limit,
+    std::uint32_t attempts,
+    bool retry_after_exceeded_max) {
     OmsError err;
     err.code = OmsErrorCode::HttpError;
     err.http_status = status;
+    err.http_category = category.value_or(QuantXCore::utils::classify_http_status(status));
+    err.retry_after = retry_after;
+    err.rate_limit = std::move(rate_limit);
+    err.attempts = attempts;
 
     std::string detail;
     if (!body.empty()) {
@@ -191,6 +202,10 @@ std::string format_double(double val, int precision = 8) {
     }
     if (!detail.empty()) {
         err.message += ": " + detail;
+    }
+    if (retry_after_exceeded_max && err.retry_after.has_value()) {
+        err.message += "; Retry-After " + std::to_string(err.retry_after->count()) +
+                       "ms exceeds configured max_retry_after";
     }
     return err;
 }
@@ -348,12 +363,14 @@ public:
     Impl(std::string api_key,
          std::string api_secret,
          QuantXCore::config::TradingConfig config,
-         QuantXCore::utils::HttpTimeoutConfig timeouts = {})
+         QuantXCore::utils::HttpTimeoutConfig timeouts = {},
+         QuantXCore::utils::HttpRetryPolicy retry_policy = {})
         : Impl(std::move(api_key),
                std::move(api_secret),
                config,
                QuantXCore::config::resolve_binance_endpoints(config),
-               timeouts) {}
+               timeouts,
+               retry_policy) {}
 
     Impl(std::string api_key,
          std::string api_secret,
@@ -369,7 +386,8 @@ public:
          std::string api_secret,
          std::string host,
          std::string port,
-         QuantXCore::utils::HttpTimeoutConfig timeouts = {})
+         QuantXCore::utils::HttpTimeoutConfig timeouts = {},
+         QuantXCore::utils::HttpRetryPolicy retry_policy = {})
         : trading_config_(std::nullopt),
           api_key_(std::move(api_key)),
           api_secret_(std::move(api_secret)),
@@ -379,6 +397,7 @@ public:
           connect_port_(port_),
           tls_host_(host_),
           timeouts_(validated_timeouts(timeouts)),
+          retry_policy_(validated_retry_policy(retry_policy)),
           ctx_(QuantXCore::utils::make_client_tls_context()) {}
 
     Impl(std::string api_key,
@@ -402,6 +421,8 @@ public:
                         : host_),
           timeouts_(validated_timeouts(
               override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
+          retry_policy_(validated_retry_policy(
+              override_opts.retry_policy.value_or(QuantXCore::utils::HttpRetryPolicy{}))),
           test_hooks_{
               override_opts.simulated_dns_delay,
               override_opts.simulated_connect_delay,
@@ -420,64 +441,73 @@ public:
     }
 
     OrderResponse place_order(const OrderRequest& req, std::stop_token stop_token) {
-        std::stringstream query;
-        int64_t timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
+        auto build_target = [this, &req]() {
+            std::stringstream query;
+            const std::int64_t timestamp = current_timestamp_ms();
 
-        query << "symbol=" << req.symbol
-              << "&side=" << (req.side == OrderSide::BUY ? "BUY" : "SELL")
-              << "&type=" << (req.type == OrderType::LIMIT ? "LIMIT" : "MARKET")
-              << "&quantity=" << format_double(req.quantity, 6);
+            query << "symbol=" << req.symbol
+                  << "&side=" << (req.side == OrderSide::BUY ? "BUY" : "SELL")
+                  << "&type=" << (req.type == OrderType::LIMIT ? "LIMIT" : "MARKET")
+                  << "&quantity=" << format_double(req.quantity, 6);
 
-        if (req.type == OrderType::LIMIT) {
-            query << "&price=" << format_double(req.price, 2);
-            query << "&timeInForce=";
-            switch (req.time_in_force) {
-                case TimeInForce::GTC: query << "GTC"; break;
-                case TimeInForce::IOC: query << "IOC"; break;
-                case TimeInForce::FOK: query << "FOK"; break;
+            if (req.type == OrderType::LIMIT) {
+                query << "&price=" << format_double(req.price, 2);
+                query << "&timeInForce=";
+                switch (req.time_in_force) {
+                    case TimeInForce::GTC: query << "GTC"; break;
+                    case TimeInForce::IOC: query << "IOC"; break;
+                    case TimeInForce::FOK: query << "FOK"; break;
+                }
             }
-        }
 
-        if (!req.client_order_id.empty()) {
-            query << "&newClientOrderId=" << req.client_order_id;
-        }
+            if (!req.client_order_id.empty()) {
+                query << "&newClientOrderId=" << req.client_order_id;
+            }
 
-        query << "&timestamp=" << timestamp;
+            query << "&timestamp=" << timestamp;
 
-        std::string query_str = query.str();
-        std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
-        std::string full_target = "/api/v3/order?" + query_str + "&signature=" + signature;
+            const std::string query_str = query.str();
+            const std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
+            return "/api/v3/order?" + query_str + "&signature=" + signature;
+        };
 
-        return send_http_request(http::verb::post, full_target, std::move(stop_token));
+        // Never retry non-idempotent order placement.
+        return send_http_request(
+            http::verb::post, build_target, /*retry_eligible=*/false, std::move(stop_token));
     }
 
     OrderResponse cancel_order(const std::string& symbol,
                                int64_t order_id,
                                std::stop_token stop_token) {
-        int64_t timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
+        auto build_target = [this, &symbol, order_id]() {
+            const std::int64_t timestamp = current_timestamp_ms();
+            const std::string query_str = "symbol=" + symbol +
+                                          "&orderId=" + std::to_string(order_id) +
+                                          "&timestamp=" + std::to_string(timestamp);
+            const std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
+            return "/api/v3/order?" + query_str + "&signature=" + signature;
+        };
 
-        std::string query_str = "symbol=" + symbol + "&orderId=" + std::to_string(order_id) +
-                                "&timestamp=" + std::to_string(timestamp);
-        std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
-        std::string full_target = "/api/v3/order?" + query_str + "&signature=" + signature;
-
-        return send_http_request(http::verb::delete_, full_target, std::move(stop_token));
+        // Never retry order cancellation.
+        return send_http_request(
+            http::verb::delete_, build_target, /*retry_eligible=*/false, std::move(stop_token));
     }
 
     OrderResponse query_order(const std::string& symbol,
                               int64_t order_id,
                               std::stop_token stop_token) {
-        int64_t timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
+        auto build_target = [this, &symbol, order_id]() {
+            const std::int64_t timestamp = current_timestamp_ms();
+            const std::string query_str = "symbol=" + symbol +
+                                          "&orderId=" + std::to_string(order_id) +
+                                          "&timestamp=" + std::to_string(timestamp);
+            const std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
+            return "/api/v3/order?" + query_str + "&signature=" + signature;
+        };
 
-        std::string query_str = "symbol=" + symbol + "&orderId=" + std::to_string(order_id) +
-                                "&timestamp=" + std::to_string(timestamp);
-        std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
-        std::string full_target = "/api/v3/order?" + query_str + "&signature=" + signature;
-
-        return send_http_request(http::verb::get, full_target, std::move(stop_token));
+        // Signed read-only GET: eligible for safe retry with fresh timestamp & signature per attempt.
+        return send_http_request(
+            http::verb::get, build_target, /*retry_eligible=*/true, std::move(stop_token));
     }
 
     BalanceResult get_account_balance(const std::string& asset, std::stop_token stop_token) {
@@ -488,19 +518,26 @@ public:
                 "asset"));
         }
 
-        int64_t timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
+        auto build_target = [this]() {
+            const std::int64_t timestamp = current_timestamp_ms();
+            const std::string query_str = "timestamp=" + std::to_string(timestamp);
+            const std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
+            return "/api/v3/account?" + query_str + "&signature=" + signature;
+        };
 
-        std::string query_str = "timestamp=" + std::to_string(timestamp);
-        std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
-        std::string full_target = "/api/v3/account?" + query_str + "&signature=" + signature;
-
-        const auto body_res = send_signed_request(http::verb::get, full_target, std::move(stop_token));
-        if (!body_res.ok()) {
-            return BalanceResult::failure(body_res.error());
+        // Signed read-only GET: eligible for safe retry with fresh timestamp & signature per attempt.
+        const auto response_res = send_signed_request(
+            http::verb::get, build_target, /*retry_eligible=*/true, std::move(stop_token));
+        if (!response_res.ok()) {
+            return BalanceResult::failure(response_res.error());
         }
 
-        return parse_account_balance_json(body_res.value(), asset);
+        auto parsed = parse_account_balance_json(response_res.value().body, asset);
+        if (!parsed.ok()) {
+            parsed.error().attempts = response_res.value().attempts;
+            parsed.error().rate_limit = response_res.value().rate_limit;
+        }
+        return parsed;
     }
 
     void set_timeouts(QuantXCore::utils::HttpTimeoutConfig new_timeouts) {
@@ -512,6 +549,17 @@ public:
     [[nodiscard]] QuantXCore::utils::HttpTimeoutConfig timeouts() const {
         std::lock_guard<std::mutex> lock(timeouts_mu_);
         return timeouts_;
+    }
+
+    void set_retry_policy(QuantXCore::utils::HttpRetryPolicy new_policy) {
+        QuantXCore::utils::validate_http_retry_policy(new_policy);
+        std::lock_guard<std::mutex> lock(timeouts_mu_);
+        retry_policy_ = new_policy;
+    }
+
+    [[nodiscard]] QuantXCore::utils::HttpRetryPolicy retry_policy() const {
+        std::lock_guard<std::mutex> lock(timeouts_mu_);
+        return retry_policy_;
     }
 
     void cancel_all() noexcept {
@@ -527,17 +575,36 @@ public:
     }
 
 private:
+    struct SignedResponsePayload {
+        std::string body;
+        std::uint32_t attempts{0};
+        std::optional<QuantXCore::utils::RateLimitInfo> rate_limit{std::nullopt};
+    };
+
+    [[nodiscard]] static std::int64_t current_timestamp_ms() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
     static QuantXCore::utils::HttpTimeoutConfig validated_timeouts(
         QuantXCore::utils::HttpTimeoutConfig cfg) {
         QuantXCore::utils::validate_http_timeout_config(cfg);
         return cfg;
     }
 
+    static QuantXCore::utils::HttpRetryPolicy validated_retry_policy(
+        QuantXCore::utils::HttpRetryPolicy policy) {
+        QuantXCore::utils::validate_http_retry_policy(policy);
+        return policy;
+    }
+
     Impl(std::string api_key,
          std::string api_secret,
          QuantXCore::config::TradingConfig config,
          const QuantXCore::config::BinanceEndpoints& endpoints,
-         QuantXCore::utils::HttpTimeoutConfig timeouts)
+         QuantXCore::utils::HttpTimeoutConfig timeouts,
+         QuantXCore::utils::HttpRetryPolicy retry_policy)
         : trading_config_(config),
           api_key_(std::move(api_key)),
           api_secret_(std::move(api_secret)),
@@ -547,6 +614,7 @@ private:
           connect_port_(port_),
           tls_host_(host_),
           timeouts_(validated_timeouts(timeouts)),
+          retry_policy_(validated_retry_policy(retry_policy)),
           ctx_(QuantXCore::utils::make_client_tls_context()) {}
 
     Impl(std::string api_key,
@@ -570,6 +638,8 @@ private:
                         : host_),
           timeouts_(validated_timeouts(
               override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
+          retry_policy_(validated_retry_policy(
+              override_opts.retry_policy.value_or(QuantXCore::utils::HttpRetryPolicy{}))),
           test_hooks_{
               override_opts.simulated_dns_delay,
               override_opts.simulated_connect_delay,
@@ -583,48 +653,70 @@ private:
               override_opts.use_system_ca,
           })) {}
 
-    OmsResult<std::string> send_signed_request(http::verb method,
-                                               const std::string& target,
-                                               std::stop_token stop_token) {
+    template <typename TargetBuilder>
+    OmsResult<SignedResponsePayload> send_signed_request(http::verb method,
+                                                         TargetBuilder&& build_target,
+                                                         bool retry_eligible,
+                                                         std::stop_token stop_token) {
         try {
-            QuantXCore::utils::HttpsRequest request;
-            request.method = method;
-            request.connect_host = connect_host_;
-            request.connect_port = connect_port_;
-            request.tls_host = tls_host_;
-            request.host_header = host_;
-            request.target = target;
-            request.headers = {
-                {"X-MBX-APIKEY", api_key_},
-                {"Content-Type", "application/x-www-form-urlencoded"},
+            const auto current_timeouts = timeouts();
+            const auto current_policy = retry_policy();
+
+            auto make_request = [this, method, &build_target, current_timeouts]() {
+                QuantXCore::utils::HttpsRequest request;
+                request.method = method;
+                request.connect_host = connect_host_;
+                request.connect_port = connect_port_;
+                request.tls_host = tls_host_;
+                request.host_header = host_;
+                request.target = build_target();
+                request.headers = {
+                    {"X-MBX-APIKEY", api_key_},
+                    {"Content-Type", "application/x-www-form-urlencoded"},
+                };
+                request.timeouts = current_timeouts;
+                request.test_hooks = test_hooks_;
+                return request;
             };
-            request.timeouts = timeouts();
-            request.test_hooks = test_hooks_;
 
-            const auto transport_result = QuantXCore::utils::execute_https_request(
-                ctx_, request, std::move(stop_token), &cancellation_registry_, &dns_resolver_);
+            auto outcome = QuantXCore::utils::execute_https_with_retry(
+                ctx_,
+                make_request,
+                current_policy,
+                retry_eligible,
+                std::move(stop_token),
+                &cancellation_registry_,
+                &dns_resolver_);
 
-            if (const auto* err = std::get_if<QuantXCore::utils::HttpsError>(&transport_result)) {
-                return OmsResult<std::string>::failure(OmsError{
-                    map_transport_error_code(err->code),
-                    err->message,
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
+            if (const auto* err = std::get_if<QuantXCore::utils::HttpsError>(&outcome.result)) {
+                OmsError oms_err;
+                oms_err.code = map_transport_error_code(err->code);
+                oms_err.message = err->message;
+                oms_err.attempts = outcome.attempts;
+                return OmsResult<SignedResponsePayload>::failure(std::move(oms_err));
             }
 
-            const auto& response = std::get<QuantXCore::utils::HttpsResponse>(transport_result);
+            auto& response = std::get<QuantXCore::utils::HttpsResponse>(outcome.result);
             if (response.status != static_cast<unsigned int>(http::status::ok)) {
-                return OmsResult<std::string>::failure(
-                    make_http_error(response.status, response.body));
+                return OmsResult<SignedResponsePayload>::failure(make_http_error(
+                    response.status,
+                    response.body,
+                    outcome.http_category,
+                    outcome.retry_after,
+                    outcome.rate_limit,
+                    outcome.attempts,
+                    outcome.retry_after_exceeded_max));
             }
 
-            return OmsResult<std::string>::success(response.body);
+            return OmsResult<SignedResponsePayload>::success(SignedResponsePayload{
+                std::move(response.body),
+                outcome.attempts,
+                outcome.rate_limit,
+            });
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::exception& e) {
-            return OmsResult<std::string>::failure(OmsError{
+            return OmsResult<SignedResponsePayload>::failure(OmsError{
                 OmsErrorCode::NetworkError,
                 std::string("Unexpected OMS client failure: ") + e.what(),
                 std::nullopt,
@@ -634,20 +726,27 @@ private:
         }
     }
 
+    template <typename TargetBuilder>
     OrderResponse send_http_request(http::verb method,
-                                    const std::string& target,
+                                    TargetBuilder&& build_target,
+                                    bool retry_eligible,
                                     std::stop_token stop_token) {
         OrderResponse res_out;
+        std::uint32_t attempts = 0;
+        std::optional<QuantXCore::utils::RateLimitInfo> rate_limit;
         try {
-            const auto body_res = send_signed_request(method, target, std::move(stop_token));
-            if (!body_res.ok()) {
+            const auto payload_res = send_signed_request(
+                method, std::forward<TargetBuilder>(build_target), retry_eligible, std::move(stop_token));
+            if (!payload_res.ok()) {
                 res_out.success = false;
-                res_out.error = body_res.error();
-                res_out.raw_response = body_res.error().message;
+                res_out.error = payload_res.error();
+                res_out.raw_response = payload_res.error().message;
                 return res_out;
             }
 
-            res_out.raw_response = body_res.value();
+            attempts = payload_res.value().attempts;
+            rate_limit = payload_res.value().rate_limit;
+            res_out.raw_response = payload_res.value().body;
             auto json = nlohmann::json::parse(res_out.raw_response);
             res_out.success = true;
             if (json.contains("orderId")) res_out.order_id = json["orderId"].get<int64_t>();
@@ -659,13 +758,12 @@ private:
             throw;
         } catch (const std::exception& e) {
             res_out.success = false;
-            res_out.error = OmsError{
-                OmsErrorCode::JsonParseError,
-                std::string("Failed to parse OMS order response: ") + e.what(),
-                std::nullopt,
-                std::nullopt,
-                std::nullopt,
-            };
+            OmsError parse_err;
+            parse_err.code = OmsErrorCode::JsonParseError;
+            parse_err.message = std::string("Failed to parse OMS order response: ") + e.what();
+            parse_err.rate_limit = std::move(rate_limit);
+            parse_err.attempts = attempts;
+            res_out.error = std::move(parse_err);
             res_out.raw_response = std::string("Exception: ") + e.what();
         }
         return res_out;
@@ -681,6 +779,7 @@ private:
     std::string tls_host_;
     mutable std::mutex timeouts_mu_;
     QuantXCore::utils::HttpTimeoutConfig timeouts_;
+    QuantXCore::utils::HttpRetryPolicy retry_policy_;
     QuantXCore::utils::HttpsTransportTestHooks test_hooks_;
     QuantXCore::utils::HttpCancellationRegistry cancellation_registry_;
     QuantXCore::utils::DnsResolverService dns_resolver_;
@@ -690,16 +789,23 @@ private:
 BinanceOmsClient::BinanceOmsClient(std::string api_key,
                                    std::string api_secret,
                                    QuantXCore::config::TradingConfig config,
-                                   QuantXCore::utils::HttpTimeoutConfig timeouts)
-    : impl_(std::make_unique<Impl>(std::move(api_key), std::move(api_secret), config, timeouts)) {}
+                                   QuantXCore::utils::HttpTimeoutConfig timeouts,
+                                   QuantXCore::utils::HttpRetryPolicy retry_policy)
+    : impl_(std::make_unique<Impl>(
+          std::move(api_key), std::move(api_secret), config, timeouts, retry_policy)) {}
 
 BinanceOmsClient::BinanceOmsClient(std::string api_key,
                                    std::string api_secret,
                                    std::string host,
                                    std::string port,
-                                   QuantXCore::utils::HttpTimeoutConfig timeouts)
-    : impl_(std::make_unique<Impl>(
-          std::move(api_key), std::move(api_secret), std::move(host), std::move(port), timeouts)) {}
+                                   QuantXCore::utils::HttpTimeoutConfig timeouts,
+                                   QuantXCore::utils::HttpRetryPolicy retry_policy)
+    : impl_(std::make_unique<Impl>(std::move(api_key),
+                                   std::move(api_secret),
+                                   std::move(host),
+                                   std::move(port),
+                                   timeouts,
+                                   retry_policy)) {}
 
 BinanceOmsClient::BinanceOmsClient(TestConstructorTag, std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
@@ -730,6 +836,14 @@ void BinanceOmsClient::set_timeouts(QuantXCore::utils::HttpTimeoutConfig timeout
 
 QuantXCore::utils::HttpTimeoutConfig BinanceOmsClient::timeouts() const {
     return impl_->timeouts();
+}
+
+void BinanceOmsClient::set_retry_policy(QuantXCore::utils::HttpRetryPolicy retry_policy) {
+    impl_->set_retry_policy(retry_policy);
+}
+
+QuantXCore::utils::HttpRetryPolicy BinanceOmsClient::retry_policy() const {
+    return impl_->retry_policy();
 }
 
 void BinanceOmsClient::cancel_all() noexcept {

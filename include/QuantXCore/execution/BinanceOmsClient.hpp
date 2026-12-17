@@ -18,6 +18,7 @@
 
 #include "QuantXCore/config/BinanceEndpoints.hpp"
 #include "QuantXCore/config/TradingConfig.hpp"
+#include "QuantXCore/utils/HttpRetryPolicy.hpp"
 #include "QuantXCore/utils/HttpTimeoutConfig.hpp"
 
 namespace QuantXCore::utils {
@@ -73,6 +74,10 @@ struct OmsError {
     std::optional<unsigned int> http_status{std::nullopt};
     std::optional<std::int64_t> exchange_code{std::nullopt};
     std::optional<std::string> field{std::nullopt};
+    std::optional<QuantXCore::utils::HttpErrorCategory> http_category{std::nullopt};
+    std::optional<std::chrono::milliseconds> retry_after{std::nullopt};
+    std::optional<QuantXCore::utils::RateLimitInfo> rate_limit{std::nullopt};
+    std::uint32_t attempts{0};
 
     [[nodiscard]] bool operator==(const OmsError&) const = default;
 };
@@ -192,6 +197,7 @@ struct OmsClientConnectionOverride {
     bool force_timeout_before_dns_completion{false};
     bool force_timeout_before_connect_completion{false};
     bool force_timeout_before_handshake_completion{false};
+    std::optional<QuantXCore::utils::HttpRetryPolicy> retry_policy = std::nullopt;
 };
 
 std::unique_ptr<BinanceOmsClient> make_binance_oms_client_for_test(
@@ -220,12 +226,14 @@ public:
     BinanceOmsClient(std::string api_key,
                      std::string api_secret,
                      QuantXCore::config::TradingConfig config = {},
-                     QuantXCore::utils::HttpTimeoutConfig timeouts = {});
+                     QuantXCore::utils::HttpTimeoutConfig timeouts = {},
+                     QuantXCore::utils::HttpRetryPolicy retry_policy = {});
     BinanceOmsClient(std::string api_key,
                      std::string api_secret,
                      std::string host,
                      std::string port,
-                     QuantXCore::utils::HttpTimeoutConfig timeouts = {});
+                     QuantXCore::utils::HttpTimeoutConfig timeouts = {},
+                     QuantXCore::utils::HttpRetryPolicy retry_policy = {});
     template <typename Host>
         requires std::convertible_to<Host, std::string_view>
     BinanceOmsClient(std::string api_key,
@@ -257,6 +265,9 @@ public:
 
     void set_timeouts(QuantXCore::utils::HttpTimeoutConfig timeouts);
     [[nodiscard]] QuantXCore::utils::HttpTimeoutConfig timeouts() const;
+
+    void set_retry_policy(QuantXCore::utils::HttpRetryPolicy retry_policy);
+    [[nodiscard]] QuantXCore::utils::HttpRetryPolicy retry_policy() const;
 
     // Cancels all currently in-flight requests on this client instance without
     // affecting subsequent requests.

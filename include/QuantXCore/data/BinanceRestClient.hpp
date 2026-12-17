@@ -19,6 +19,7 @@
 #include "QuantXCore/config/BinanceEndpoints.hpp"
 #include "QuantXCore/config/TradingConfig.hpp"
 #include "QuantXCore/data/OrderBookSync.hpp"
+#include "QuantXCore/utils/HttpRetryPolicy.hpp"
 #include "QuantXCore/utils/HttpTimeoutConfig.hpp"
 
 namespace QuantXCore::utils {
@@ -71,6 +72,10 @@ struct RestError {
     std::optional<unsigned int> http_status{std::nullopt};
     std::optional<std::int64_t> exchange_code{std::nullopt};
     std::optional<std::string> field{std::nullopt};
+    std::optional<QuantXCore::utils::HttpErrorCategory> http_category{std::nullopt};
+    std::optional<std::chrono::milliseconds> retry_after{std::nullopt};
+    std::optional<QuantXCore::utils::RateLimitInfo> rate_limit{std::nullopt};
+    std::uint32_t attempts{0};
 
     [[nodiscard]] bool operator==(const RestError&) const = default;
 };
@@ -167,6 +172,7 @@ struct RestClientConnectionOverride {
     bool force_timeout_before_dns_completion{false};
     bool force_timeout_before_connect_completion{false};
     bool force_timeout_before_handshake_completion{false};
+    std::optional<QuantXCore::utils::HttpRetryPolicy> retry_policy = std::nullopt;
 };
 
 std::unique_ptr<BinanceRestClient> make_binance_rest_client_for_test(
@@ -184,12 +190,14 @@ class BinanceRestClient {
 public:
     explicit BinanceRestClient(
         QuantXCore::config::TradingConfig config = {},
-        QuantXCore::utils::HttpTimeoutConfig timeouts = {});
+        QuantXCore::utils::HttpTimeoutConfig timeouts = {},
+        QuantXCore::utils::HttpRetryPolicy retry_policy = {});
     explicit BinanceRestClient(
         std::string host,
         std::string port = "443",
         std::string depth_snapshot_path = "/api/v3/depth",
-        QuantXCore::utils::HttpTimeoutConfig timeouts = {});
+        QuantXCore::utils::HttpTimeoutConfig timeouts = {},
+        QuantXCore::utils::HttpRetryPolicy retry_policy = {});
     ~BinanceRestClient();
 
     // Fetch L2 Order Book Snapshot using the resolved depth snapshot path
@@ -201,6 +209,9 @@ public:
 
     void set_timeouts(QuantXCore::utils::HttpTimeoutConfig timeouts);
     [[nodiscard]] QuantXCore::utils::HttpTimeoutConfig timeouts() const;
+
+    void set_retry_policy(QuantXCore::utils::HttpRetryPolicy retry_policy);
+    [[nodiscard]] QuantXCore::utils::HttpRetryPolicy retry_policy() const;
 
     // Cancels all currently in-flight requests on this client instance without
     // affecting subsequent requests.
