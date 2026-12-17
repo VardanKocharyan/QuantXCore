@@ -1,11 +1,13 @@
 #ifndef QUANTXCORE_BINANCE_REST_CLIENT_HPP
 #define QUANTXCORE_BINANCE_REST_CLIENT_HPP
 
+#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -17,11 +19,18 @@
 #include "QuantXCore/config/BinanceEndpoints.hpp"
 #include "QuantXCore/config/TradingConfig.hpp"
 #include "QuantXCore/data/OrderBookSync.hpp"
+#include "QuantXCore/utils/HttpTimeoutConfig.hpp"
+
+namespace QuantXCore::utils {
+class DnsResolverService;
+}
 
 namespace quantxcore::data {
 
 /// Machine-readable error classification for Market Data REST requests and parsing.
 enum class RestErrorCode {
+    TimeoutError,       ///< Bounded DNS, connect, TLS handshake, HTTP write, or HTTP read timeout expired
+    CancelledError,     ///< Request cancelled via std::stop_token or client cancel_all()
     TlsError,           ///< TLS configuration, handshake, certificate, or hostname verification failure
     NetworkError,       ///< DNS resolution, TCP connect, or transport I/O failure
     HttpError,          ///< Non-200 HTTP status returned by the server
@@ -33,6 +42,10 @@ enum class RestErrorCode {
 
 [[nodiscard]] constexpr std::string_view to_string(RestErrorCode code) noexcept {
     switch (code) {
+        case RestErrorCode::TimeoutError:
+            return "TimeoutError";
+        case RestErrorCode::CancelledError:
+            return "CancelledError";
         case RestErrorCode::TlsError:
             return "TlsError";
         case RestErrorCode::NetworkError:
@@ -147,6 +160,13 @@ struct RestClientConnectionOverride {
     std::optional<std::string> tls_server_host = std::nullopt;
     std::optional<std::filesystem::path> ca_bundle_path = std::nullopt;
     bool use_system_ca{false};
+    std::optional<QuantXCore::utils::HttpTimeoutConfig> timeouts = std::nullopt;
+    std::optional<std::chrono::milliseconds> simulated_dns_delay = std::nullopt;
+    std::optional<std::chrono::milliseconds> simulated_connect_delay = std::nullopt;
+    std::shared_ptr<QuantXCore::utils::DnsResolverService> custom_dns_resolver{nullptr};
+    bool force_timeout_before_dns_completion{false};
+    bool force_timeout_before_connect_completion{false};
+    bool force_timeout_before_handshake_completion{false};
 };
 
 std::unique_ptr<BinanceRestClient> make_binance_rest_client_for_test(
@@ -162,16 +182,29 @@ std::unique_ptr<BinanceRestClient> make_binance_rest_client_for_test(
 
 class BinanceRestClient {
 public:
-    explicit BinanceRestClient(QuantXCore::config::TradingConfig config = {});
-    explicit BinanceRestClient(std::string host,
-                               std::string port = "443",
-                               std::string depth_snapshot_path = "/api/v3/depth");
+    explicit BinanceRestClient(
+        QuantXCore::config::TradingConfig config = {},
+        QuantXCore::utils::HttpTimeoutConfig timeouts = {});
+    explicit BinanceRestClient(
+        std::string host,
+        std::string port = "443",
+        std::string depth_snapshot_path = "/api/v3/depth",
+        QuantXCore::utils::HttpTimeoutConfig timeouts = {});
     ~BinanceRestClient();
 
     // Fetch L2 Order Book Snapshot using the resolved depth snapshot path
     // (GET /api/v3/depth for Spot, GET /fapi/v1/depth for USD-M Futures).
     [[nodiscard]] DepthSnapshotResult fetch_order_book_snapshot(
-        const std::string& symbol, int limit = 1000);
+        const std::string& symbol,
+        int limit = 1000,
+        std::stop_token stop_token = {});
+
+    void set_timeouts(QuantXCore::utils::HttpTimeoutConfig timeouts);
+    [[nodiscard]] QuantXCore::utils::HttpTimeoutConfig timeouts() const;
+
+    // Cancels all currently in-flight requests on this client instance without
+    // affecting subsequent requests.
+    void cancel_all() noexcept;
 
     [[nodiscard]] std::optional<QuantXCore::config::TradingConfig> trading_config() const noexcept;
 

@@ -22,6 +22,7 @@ add_executable(quantxcore_unit_tests
     binance_oms_test.cpp
     binance_oms_balance_test.cpp
     binance_oms_tls_test.cpp
+    http_timeout_cancellation_test.cpp
     performance_analytics_test.cpp
     live_engine_test.cpp
     database_manager_test.cpp

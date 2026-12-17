@@ -1,18 +1,11 @@
 #include "QuantXCore/execution/BinanceOmsClient.hpp"
+#include "QuantXCore/utils/HttpsTransport.hpp"
 #include "QuantXCore/utils/TlsUtils.hpp"
 
-#include <boost/asio/connect.hpp>
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/ssl/error.hpp>
-#include <boost/asio/ssl/stream.hpp>
-#include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
-#include <boost/beast/version.hpp>
 
-#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
-#include <openssl/ssl.h>
 
 #include <charconv>
 #include <chrono>
@@ -23,12 +16,14 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 
 namespace quantxcore::execution {
 
@@ -36,7 +31,6 @@ namespace beast = boost::beast;
 namespace http = beast::http;
 namespace net = boost::asio;
 namespace ssl = net::ssl;
-using tcp = net::ip::tcp;
 
 namespace {
 constexpr std::size_t kMaxErrorBodySnippetBytes = 256;
@@ -139,22 +133,19 @@ std::string format_double(double val, int precision = 8) {
     return true;
 }
 
-[[nodiscard]] bool is_tls_error_code(const beast::error_code& ec) noexcept {
-    if (ec.category() == net::error::get_ssl_category()) {
-#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
-        const auto packed = static_cast<unsigned long>(ec.value());
-        if (ERR_GET_LIB(packed) == ERR_LIB_SSL &&
-            ERR_GET_REASON(packed) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
-            return false;
-        }
-#endif
-        return true;
+[[nodiscard]] constexpr OmsErrorCode map_transport_error_code(
+    QuantXCore::utils::HttpsErrorCode code) noexcept {
+    switch (code) {
+        case QuantXCore::utils::HttpsErrorCode::TimeoutError:
+            return OmsErrorCode::TimeoutError;
+        case QuantXCore::utils::HttpsErrorCode::CancelledError:
+            return OmsErrorCode::CancelledError;
+        case QuantXCore::utils::HttpsErrorCode::TlsError:
+            return OmsErrorCode::TlsError;
+        case QuantXCore::utils::HttpsErrorCode::NetworkError:
+            return OmsErrorCode::NetworkError;
     }
-    if (ec.category() == ssl::error::get_stream_category()) {
-        return ec != ssl::error::stream_truncated &&
-               ec != ssl::error::unspecified_system_error;
-    }
-    return false;
+    return OmsErrorCode::NetworkError;
 }
 
 [[nodiscard]] OmsError make_http_error(unsigned int status, std::string_view body) {
@@ -356,11 +347,13 @@ class BinanceOmsClient::Impl {
 public:
     Impl(std::string api_key,
          std::string api_secret,
-         QuantXCore::config::TradingConfig config)
+         QuantXCore::config::TradingConfig config,
+         QuantXCore::utils::HttpTimeoutConfig timeouts = {})
         : Impl(std::move(api_key),
                std::move(api_secret),
                config,
-               QuantXCore::config::resolve_binance_endpoints(config)) {}
+               QuantXCore::config::resolve_binance_endpoints(config),
+               timeouts) {}
 
     Impl(std::string api_key,
          std::string api_secret,
@@ -372,7 +365,11 @@ public:
                QuantXCore::config::resolve_binance_endpoints(config),
                std::move(override_opts)) {}
 
-    Impl(std::string api_key, std::string api_secret, std::string host, std::string port)
+    Impl(std::string api_key,
+         std::string api_secret,
+         std::string host,
+         std::string port,
+         QuantXCore::utils::HttpTimeoutConfig timeouts = {})
         : trading_config_(std::nullopt),
           api_key_(std::move(api_key)),
           api_secret_(std::move(api_secret)),
@@ -381,7 +378,7 @@ public:
           connect_host_(host_),
           connect_port_(port_),
           tls_host_(host_),
-          ioc_(),
+          timeouts_(validated_timeouts(timeouts)),
           ctx_(QuantXCore::utils::make_client_tls_context()) {}
 
     Impl(std::string api_key,
@@ -403,13 +400,26 @@ public:
           tls_host_(override_opts.tls_server_host.has_value()
                         ? std::move(*override_opts.tls_server_host)
                         : host_),
-          ioc_(),
+          timeouts_(validated_timeouts(
+              override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
+          test_hooks_{
+              override_opts.simulated_dns_delay,
+              override_opts.simulated_connect_delay,
+              std::move(override_opts.custom_dns_resolver),
+              override_opts.force_timeout_before_dns_completion,
+              override_opts.force_timeout_before_connect_completion,
+              override_opts.force_timeout_before_handshake_completion,
+          },
           ctx_(QuantXCore::utils::make_client_tls_context(QuantXCore::utils::TlsClientOptions{
               std::move(override_opts.ca_bundle_path),
               override_opts.use_system_ca,
           })) {}
 
-    OrderResponse place_order(const OrderRequest& req) {
+    ~Impl() {
+        cancellation_registry_.cancel_all();
+    }
+
+    OrderResponse place_order(const OrderRequest& req, std::stop_token stop_token) {
         std::stringstream query;
         int64_t timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -439,10 +449,12 @@ public:
         std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
         std::string full_target = "/api/v3/order?" + query_str + "&signature=" + signature;
 
-        return send_http_request(http::verb::post, full_target);
+        return send_http_request(http::verb::post, full_target, std::move(stop_token));
     }
 
-    OrderResponse cancel_order(const std::string& symbol, int64_t order_id) {
+    OrderResponse cancel_order(const std::string& symbol,
+                               int64_t order_id,
+                               std::stop_token stop_token) {
         int64_t timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
 
@@ -451,10 +463,12 @@ public:
         std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
         std::string full_target = "/api/v3/order?" + query_str + "&signature=" + signature;
 
-        return send_http_request(http::verb::delete_, full_target);
+        return send_http_request(http::verb::delete_, full_target, std::move(stop_token));
     }
 
-    OrderResponse query_order(const std::string& symbol, int64_t order_id) {
+    OrderResponse query_order(const std::string& symbol,
+                              int64_t order_id,
+                              std::stop_token stop_token) {
         int64_t timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
 
@@ -463,10 +477,10 @@ public:
         std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
         std::string full_target = "/api/v3/order?" + query_str + "&signature=" + signature;
 
-        return send_http_request(http::verb::get, full_target);
+        return send_http_request(http::verb::get, full_target, std::move(stop_token));
     }
 
-    BalanceResult get_account_balance(const std::string& asset) {
+    BalanceResult get_account_balance(const std::string& asset, std::stop_token stop_token) {
         if (!is_valid_asset_symbol(asset)) {
             return BalanceResult::failure(make_field_error(
                 OmsErrorCode::ValidationError,
@@ -481,12 +495,27 @@ public:
         std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
         std::string full_target = "/api/v3/account?" + query_str + "&signature=" + signature;
 
-        const auto body_res = send_signed_get_request(full_target);
+        const auto body_res = send_signed_request(http::verb::get, full_target, std::move(stop_token));
         if (!body_res.ok()) {
             return BalanceResult::failure(body_res.error());
         }
 
         return parse_account_balance_json(body_res.value(), asset);
+    }
+
+    void set_timeouts(QuantXCore::utils::HttpTimeoutConfig new_timeouts) {
+        QuantXCore::utils::validate_http_timeout_config(new_timeouts);
+        std::lock_guard<std::mutex> lock(timeouts_mu_);
+        timeouts_ = new_timeouts;
+    }
+
+    [[nodiscard]] QuantXCore::utils::HttpTimeoutConfig timeouts() const {
+        std::lock_guard<std::mutex> lock(timeouts_mu_);
+        return timeouts_;
+    }
+
+    void cancel_all() noexcept {
+        cancellation_registry_.cancel_all();
     }
 
     [[nodiscard]] std::optional<QuantXCore::config::TradingConfig> trading_config() const noexcept {
@@ -498,10 +527,17 @@ public:
     }
 
 private:
+    static QuantXCore::utils::HttpTimeoutConfig validated_timeouts(
+        QuantXCore::utils::HttpTimeoutConfig cfg) {
+        QuantXCore::utils::validate_http_timeout_config(cfg);
+        return cfg;
+    }
+
     Impl(std::string api_key,
          std::string api_secret,
          QuantXCore::config::TradingConfig config,
-         const QuantXCore::config::BinanceEndpoints& endpoints)
+         const QuantXCore::config::BinanceEndpoints& endpoints,
+         QuantXCore::utils::HttpTimeoutConfig timeouts)
         : trading_config_(config),
           api_key_(std::move(api_key)),
           api_secret_(std::move(api_secret)),
@@ -510,7 +546,7 @@ private:
           connect_host_(host_),
           connect_port_(port_),
           tls_host_(host_),
-          ioc_(),
+          timeouts_(validated_timeouts(timeouts)),
           ctx_(QuantXCore::utils::make_client_tls_context()) {}
 
     Impl(std::string api_key,
@@ -532,107 +568,59 @@ private:
           tls_host_(override_opts.tls_server_host.has_value()
                         ? std::move(*override_opts.tls_server_host)
                         : host_),
-          ioc_(),
+          timeouts_(validated_timeouts(
+              override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
+          test_hooks_{
+              override_opts.simulated_dns_delay,
+              override_opts.simulated_connect_delay,
+              std::move(override_opts.custom_dns_resolver),
+              override_opts.force_timeout_before_dns_completion,
+              override_opts.force_timeout_before_connect_completion,
+              override_opts.force_timeout_before_handshake_completion,
+          },
           ctx_(QuantXCore::utils::make_client_tls_context(QuantXCore::utils::TlsClientOptions{
               std::move(override_opts.ca_bundle_path),
               override_opts.use_system_ca,
           })) {}
 
-    OmsResult<std::string> send_signed_get_request(const std::string& target) {
+    OmsResult<std::string> send_signed_request(http::verb method,
+                                               const std::string& target,
+                                               std::stop_token stop_token) {
         try {
-            // Use a per-request io_context so concurrent get_account_balance() calls
-            // never race with each other or with order requests sharing ioc_.
-            net::io_context local_ioc;
-            tcp::resolver resolver(local_ioc);
-            ssl::stream<tcp::socket> stream(local_ioc, ctx_);
+            QuantXCore::utils::HttpsRequest request;
+            request.method = method;
+            request.connect_host = connect_host_;
+            request.connect_port = connect_port_;
+            request.tls_host = tls_host_;
+            request.host_header = host_;
+            request.target = target;
+            request.headers = {
+                {"X-MBX-APIKEY", api_key_},
+                {"Content-Type", "application/x-www-form-urlencoded"},
+            };
+            request.timeouts = timeouts();
+            request.test_hooks = test_hooks_;
 
-            try {
-                QuantXCore::utils::configure_client_tls_session(stream, tls_host_);
-            } catch (const std::bad_alloc&) {
-                throw;
-            } catch (const std::exception& e) {
+            const auto transport_result = QuantXCore::utils::execute_https_request(
+                ctx_, request, std::move(stop_token), &cancellation_registry_, &dns_resolver_);
+
+            if (const auto* err = std::get_if<QuantXCore::utils::HttpsError>(&transport_result)) {
                 return OmsResult<std::string>::failure(OmsError{
-                    OmsErrorCode::TlsError,
-                    std::string("TLS session configuration failed: ") + e.what(),
+                    map_transport_error_code(err->code),
+                    err->message,
                     std::nullopt,
                     std::nullopt,
                     std::nullopt,
                 });
             }
 
-            beast::error_code ec;
-            const auto results = resolver.resolve(connect_host_, connect_port_, ec);
-            if (ec) {
-                return OmsResult<std::string>::failure(OmsError{
-                    OmsErrorCode::NetworkError,
-                    "DNS resolution failed: " + ec.message(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
-            }
-
-            net::connect(stream.next_layer(), results, ec);
-            if (ec) {
-                return OmsResult<std::string>::failure(OmsError{
-                    OmsErrorCode::NetworkError,
-                    "TCP connection failed: " + ec.message(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
-            }
-
-            stream.handshake(ssl::stream_base::client, ec);
-            if (ec) {
-                return OmsResult<std::string>::failure(OmsError{
-                    is_tls_error_code(ec) ? OmsErrorCode::TlsError : OmsErrorCode::NetworkError,
-                    "TLS handshake failed: " + ec.message(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
-            }
-
-            http::request<http::string_body> req{http::verb::get, target, 11};
-            req.set(http::field::host, host_);
-            req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
-            req.set("X-MBX-APIKEY", api_key_);
-            req.set(http::field::content_type, "application/x-www-form-urlencoded");
-
-            http::write(stream, req, ec);
-            if (ec) {
-                return OmsResult<std::string>::failure(OmsError{
-                    is_tls_error_code(ec) ? OmsErrorCode::TlsError : OmsErrorCode::NetworkError,
-                    "HTTP request write failed: " + ec.message(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
-            }
-
-            beast::flat_buffer buffer;
-            http::response<http::string_body> res;
-            http::read(stream, buffer, res, ec);
-            if (ec) {
-                return OmsResult<std::string>::failure(OmsError{
-                    is_tls_error_code(ec) ? OmsErrorCode::TlsError : OmsErrorCode::NetworkError,
-                    "HTTP response read failed: " + ec.message(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
-            }
-
-            beast::error_code shutdown_ec;
-            stream.shutdown(shutdown_ec);
-
-            if (res.result() != http::status::ok) {
+            const auto& response = std::get<QuantXCore::utils::HttpsResponse>(transport_result);
+            if (response.status != static_cast<unsigned int>(http::status::ok)) {
                 return OmsResult<std::string>::failure(
-                    make_http_error(res.result_int(), res.body()));
+                    make_http_error(response.status, response.body));
             }
 
-            return OmsResult<std::string>::success(std::move(res.body()));
+            return OmsResult<std::string>::success(response.body);
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::exception& e) {
@@ -646,45 +634,38 @@ private:
         }
     }
 
-    OrderResponse send_http_request(http::verb method, const std::string& target) {
+    OrderResponse send_http_request(http::verb method,
+                                    const std::string& target,
+                                    std::stop_token stop_token) {
         OrderResponse res_out;
         try {
-            tcp::resolver resolver(ioc_);
-            ssl::stream<tcp::socket> stream(ioc_, ctx_);
-
-            QuantXCore::utils::configure_client_tls_session(stream, tls_host_);
-
-            auto const results = resolver.resolve(connect_host_, connect_port_);
-            net::connect(stream.next_layer(), results);
-            stream.handshake(ssl::stream_base::client);
-
-            http::request<http::string_body> req{method, target, 11};
-            req.set(http::field::host, host_);
-            req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
-            req.set("X-MBX-APIKEY", api_key_);
-            req.set(http::field::content_type, "application/x-www-form-urlencoded");
-
-            http::write(stream, req);
-
-            beast::flat_buffer buffer;
-            http::response<http::string_body> res;
-            http::read(stream, buffer, res);
-
-            beast::error_code ec;
-            stream.shutdown(ec);
-
-            res_out.raw_response = res.body();
-            if (res.result() == http::status::ok) {
-                res_out.success = true;
-                auto json = nlohmann::json::parse(res.body());
-                if (json.contains("orderId")) res_out.order_id = json["orderId"].get<int64_t>();
-                if (json.contains("status")) res_out.status = json["status"].get<std::string>();
-                if (json.contains("executedQty")) res_out.executed_qty = std::stod(json["executedQty"].get<std::string>());
-            } else {
+            const auto body_res = send_signed_request(method, target, std::move(stop_token));
+            if (!body_res.ok()) {
                 res_out.success = false;
+                res_out.error = body_res.error();
+                res_out.raw_response = body_res.error().message;
+                return res_out;
             }
+
+            res_out.raw_response = body_res.value();
+            auto json = nlohmann::json::parse(res_out.raw_response);
+            res_out.success = true;
+            if (json.contains("orderId")) res_out.order_id = json["orderId"].get<int64_t>();
+            if (json.contains("status")) res_out.status = json["status"].get<std::string>();
+            if (json.contains("executedQty")) {
+                res_out.executed_qty = std::stod(json["executedQty"].get<std::string>());
+            }
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (const std::exception& e) {
             res_out.success = false;
+            res_out.error = OmsError{
+                OmsErrorCode::JsonParseError,
+                std::string("Failed to parse OMS order response: ") + e.what(),
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+            };
             res_out.raw_response = std::string("Exception: ") + e.what();
         }
         return res_out;
@@ -698,27 +679,62 @@ private:
     std::string connect_host_;
     std::string connect_port_;
     std::string tls_host_;
-    net::io_context ioc_;
+    mutable std::mutex timeouts_mu_;
+    QuantXCore::utils::HttpTimeoutConfig timeouts_;
+    QuantXCore::utils::HttpsTransportTestHooks test_hooks_;
+    QuantXCore::utils::HttpCancellationRegistry cancellation_registry_;
+    QuantXCore::utils::DnsResolverService dns_resolver_;
     ssl::context ctx_;
 };
 
 BinanceOmsClient::BinanceOmsClient(std::string api_key,
                                    std::string api_secret,
-                                   QuantXCore::config::TradingConfig config)
-    : impl_(std::make_unique<Impl>(std::move(api_key), std::move(api_secret), config)) {}
+                                   QuantXCore::config::TradingConfig config,
+                                   QuantXCore::utils::HttpTimeoutConfig timeouts)
+    : impl_(std::make_unique<Impl>(std::move(api_key), std::move(api_secret), config, timeouts)) {}
 
-BinanceOmsClient::BinanceOmsClient(std::string api_key, std::string api_secret, std::string host, std::string port)
-    : impl_(std::make_unique<Impl>(std::move(api_key), std::move(api_secret), std::move(host), std::move(port))) {}
+BinanceOmsClient::BinanceOmsClient(std::string api_key,
+                                   std::string api_secret,
+                                   std::string host,
+                                   std::string port,
+                                   QuantXCore::utils::HttpTimeoutConfig timeouts)
+    : impl_(std::make_unique<Impl>(
+          std::move(api_key), std::move(api_secret), std::move(host), std::move(port), timeouts)) {}
 
 BinanceOmsClient::BinanceOmsClient(TestConstructorTag, std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 
 BinanceOmsClient::~BinanceOmsClient() = default;
 
-OrderResponse BinanceOmsClient::place_order(const OrderRequest& req) { return impl_->place_order(req); }
-OrderResponse BinanceOmsClient::cancel_order(const std::string& symbol, int64_t order_id) { return impl_->cancel_order(symbol, order_id); }
-OrderResponse BinanceOmsClient::query_order(const std::string& symbol, int64_t order_id) { return impl_->query_order(symbol, order_id); }
-BalanceResult BinanceOmsClient::get_account_balance(const std::string& asset) { return impl_->get_account_balance(asset); }
+OrderResponse BinanceOmsClient::place_order(const OrderRequest& req, std::stop_token stop_token) {
+    return impl_->place_order(req, std::move(stop_token));
+}
+OrderResponse BinanceOmsClient::cancel_order(const std::string& symbol,
+                                             int64_t order_id,
+                                             std::stop_token stop_token) {
+    return impl_->cancel_order(symbol, order_id, std::move(stop_token));
+}
+OrderResponse BinanceOmsClient::query_order(const std::string& symbol,
+                                            int64_t order_id,
+                                            std::stop_token stop_token) {
+    return impl_->query_order(symbol, order_id, std::move(stop_token));
+}
+BalanceResult BinanceOmsClient::get_account_balance(const std::string& asset,
+                                                    std::stop_token stop_token) {
+    return impl_->get_account_balance(asset, std::move(stop_token));
+}
+
+void BinanceOmsClient::set_timeouts(QuantXCore::utils::HttpTimeoutConfig timeouts) {
+    impl_->set_timeouts(timeouts);
+}
+
+QuantXCore::utils::HttpTimeoutConfig BinanceOmsClient::timeouts() const {
+    return impl_->timeouts();
+}
+
+void BinanceOmsClient::cancel_all() noexcept {
+    impl_->cancel_all();
+}
 
 std::optional<QuantXCore::config::TradingConfig> BinanceOmsClient::trading_config() const noexcept {
     return impl_->trading_config();

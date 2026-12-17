@@ -1,16 +1,8 @@
 #include "QuantXCore/data/BinanceRestClient.hpp"
+#include "QuantXCore/utils/HttpsTransport.hpp"
 #include "QuantXCore/utils/TlsUtils.hpp"
 
-#include <boost/asio/connect.hpp>
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/ssl/error.hpp>
-#include <boost/asio/ssl/stream.hpp>
-#include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
-#include <boost/beast/version.hpp>
-
-#include <openssl/err.h>
-#include <openssl/ssl.h>
 
 #include <charconv>
 #include <chrono>
@@ -19,11 +11,13 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace quantxcore::data {
@@ -32,7 +26,6 @@ namespace beast = boost::beast;
 namespace http = beast::http;
 namespace net = boost::asio;
 namespace ssl = net::ssl;
-using tcp = net::ip::tcp;
 
 namespace {
 
@@ -67,11 +60,6 @@ constexpr std::size_t kMaxErrorBodySnippetBytes = 256;
     std::string bounded(text.data(), kMaxErrorBodySnippetBytes);
     bounded += "...";
     return bounded;
-}
-
-[[nodiscard]] std::int64_t current_epoch_ms() noexcept {
-    const auto now = std::chrono::system_clock::now();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
 }
 
 [[nodiscard]] RestError make_field_error(
@@ -230,23 +218,19 @@ constexpr std::size_t kMaxErrorBodySnippetBytes = 256;
     return true;
 }
 
-[[nodiscard]] bool is_tls_error_code(const beast::error_code& ec) noexcept {
-    if (ec.category() == net::error::get_ssl_category()) {
-#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
-        const auto packed = static_cast<unsigned long>(ec.value());
-        if (ERR_GET_LIB(packed) == ERR_LIB_SSL &&
-            ERR_GET_REASON(packed) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
-            return false;
-        }
-#endif
-        return true;
+[[nodiscard]] constexpr RestErrorCode map_transport_error_code(
+    QuantXCore::utils::HttpsErrorCode code) noexcept {
+    switch (code) {
+        case QuantXCore::utils::HttpsErrorCode::TimeoutError:
+            return RestErrorCode::TimeoutError;
+        case QuantXCore::utils::HttpsErrorCode::CancelledError:
+            return RestErrorCode::CancelledError;
+        case QuantXCore::utils::HttpsErrorCode::TlsError:
+            return RestErrorCode::TlsError;
+        case QuantXCore::utils::HttpsErrorCode::NetworkError:
+            return RestErrorCode::NetworkError;
     }
-    if (ec.category() == ssl::error::get_stream_category()) {
-        // stream_truncated and unspecified_system_error reflect underlying transport closure/system I/O failure.
-        return ec != ssl::error::stream_truncated &&
-               ec != ssl::error::unspecified_system_error;
-    }
-    return false;
+    return RestErrorCode::NetworkError;
 }
 
 [[nodiscard]] RestError make_http_error(unsigned int status, std::string_view body) {
@@ -443,8 +427,9 @@ DepthSnapshotResult parse_depth_snapshot_json(
 
 class BinanceRestClient::Impl {
 public:
-    explicit Impl(QuantXCore::config::TradingConfig config)
-        : Impl(config, QuantXCore::config::resolve_binance_endpoints(config)) {}
+    explicit Impl(QuantXCore::config::TradingConfig config,
+                  QuantXCore::utils::HttpTimeoutConfig timeouts = {})
+        : Impl(config, QuantXCore::config::resolve_binance_endpoints(config), timeouts) {}
 
     Impl(QuantXCore::config::TradingConfig config,
          detail::RestClientConnectionOverride override_opts)
@@ -452,7 +437,10 @@ public:
                QuantXCore::config::resolve_binance_endpoints(config),
                std::move(override_opts)) {}
 
-    Impl(std::string host, std::string port, std::string depth_snapshot_path)
+    Impl(std::string host,
+         std::string port,
+         std::string depth_snapshot_path,
+         QuantXCore::utils::HttpTimeoutConfig timeouts = {})
         : trading_config_(std::nullopt),
           host_(std::move(host)),
           port_(std::move(port)),
@@ -460,7 +448,7 @@ public:
           connect_host_(host_),
           connect_port_(port_),
           tls_host_(host_),
-          ioc_(),
+          timeouts_(validated_timeouts(timeouts)),
           ctx_(QuantXCore::utils::make_client_tls_context()) {}
 
     Impl(std::string host,
@@ -480,107 +468,60 @@ public:
           tls_host_(override_opts.tls_server_host.has_value()
                         ? std::move(*override_opts.tls_server_host)
                         : host_),
-          ioc_(),
+          timeouts_(validated_timeouts(
+              override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
+          test_hooks_{
+              override_opts.simulated_dns_delay,
+              override_opts.simulated_connect_delay,
+              std::move(override_opts.custom_dns_resolver),
+              override_opts.force_timeout_before_dns_completion,
+              override_opts.force_timeout_before_connect_completion,
+              override_opts.force_timeout_before_handshake_completion,
+          },
           ctx_(QuantXCore::utils::make_client_tls_context(QuantXCore::utils::TlsClientOptions{
               std::move(override_opts.ca_bundle_path),
               override_opts.use_system_ca,
           })) {}
 
-    DepthSnapshotResult fetch_order_book_snapshot(const std::string& symbol, int limit) {
+    ~Impl() {
+        cancellation_registry_.cancel_all();
+    }
+
+    DepthSnapshotResult fetch_order_book_snapshot(const std::string& symbol,
+                                                  int limit,
+                                                  std::stop_token stop_token) {
         try {
-            tcp::resolver resolver(ioc_);
-            ssl::stream<tcp::socket> stream(ioc_, ctx_);
-
-            try {
-                QuantXCore::utils::configure_client_tls_session(stream, tls_host_);
-            } catch (const std::bad_alloc&) {
-                throw;
-            } catch (const std::exception& e) {
-                return DepthSnapshotResult::failure(RestError{
-                    RestErrorCode::TlsError,
-                    std::string("TLS session configuration failed: ") + e.what(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
-            }
-
-            beast::error_code ec;
-            const auto results = resolver.resolve(connect_host_, connect_port_, ec);
-            if (ec) {
-                return DepthSnapshotResult::failure(RestError{
-                    RestErrorCode::NetworkError,
-                    "DNS resolution failed: " + ec.message(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
-            }
-
-            net::connect(stream.next_layer(), results, ec);
-            if (ec) {
-                return DepthSnapshotResult::failure(RestError{
-                    RestErrorCode::NetworkError,
-                    "TCP connection failed: " + ec.message(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
-            }
-
-            stream.handshake(ssl::stream_base::client, ec);
-            if (ec) {
-                return DepthSnapshotResult::failure(RestError{
-                    is_tls_error_code(ec) ? RestErrorCode::TlsError : RestErrorCode::NetworkError,
-                    "TLS handshake failed: " + ec.message(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
-            }
-
+            QuantXCore::utils::HttpsRequest request;
+            request.method = http::verb::get;
+            request.connect_host = connect_host_;
+            request.connect_port = connect_port_;
+            request.tls_host = tls_host_;
+            request.host_header = host_;
             // Target URI: <depth_snapshot_path>?symbol=BTCUSDT&limit=1000
-            const std::string target =
+            request.target =
                 depth_snapshot_path_ + "?symbol=" + symbol + "&limit=" + std::to_string(limit);
+            request.timeouts = timeouts();
+            request.test_hooks = test_hooks_;
 
-            http::request<http::string_body> req{http::verb::get, target, 11};
-            req.set(http::field::host, host_);
-            req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
+            const auto transport_result = QuantXCore::utils::execute_https_request(
+                ctx_, request, std::move(stop_token), &cancellation_registry_, &dns_resolver_);
 
-            http::write(stream, req, ec);
-            if (ec) {
+            if (const auto* err = std::get_if<QuantXCore::utils::HttpsError>(&transport_result)) {
                 return DepthSnapshotResult::failure(RestError{
-                    is_tls_error_code(ec) ? RestErrorCode::TlsError : RestErrorCode::NetworkError,
-                    "HTTP request write failed: " + ec.message(),
+                    map_transport_error_code(err->code),
+                    err->message,
                     std::nullopt,
                     std::nullopt,
                     std::nullopt,
                 });
             }
 
-            beast::flat_buffer buffer;
-            http::response<http::string_body> res;
-            http::read(stream, buffer, res, ec);
-            if (ec) {
-                return DepthSnapshotResult::failure(RestError{
-                    is_tls_error_code(ec) ? RestErrorCode::TlsError : RestErrorCode::NetworkError,
-                    "HTTP response read failed: " + ec.message(),
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                });
+            const auto& response = std::get<QuantXCore::utils::HttpsResponse>(transport_result);
+            if (response.status != static_cast<unsigned int>(http::status::ok)) {
+                return DepthSnapshotResult::failure(make_http_error(response.status, response.body));
             }
 
-            const std::int64_t received_ms = current_epoch_ms();
-
-            beast::error_code shutdown_ec;
-            stream.shutdown(shutdown_ec);
-
-            if (res.result() != http::status::ok) {
-                return DepthSnapshotResult::failure(make_http_error(res.result_int(), res.body()));
-            }
-
-            return parse_depth_snapshot_json(res.body(), symbol, received_ms);
+            return parse_depth_snapshot_json(response.body, symbol, response.received_time_ms);
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::exception& e) {
@@ -592,6 +533,21 @@ public:
                 std::nullopt,
             });
         }
+    }
+
+    void set_timeouts(QuantXCore::utils::HttpTimeoutConfig new_timeouts) {
+        QuantXCore::utils::validate_http_timeout_config(new_timeouts);
+        std::lock_guard<std::mutex> lock(timeouts_mu_);
+        timeouts_ = new_timeouts;
+    }
+
+    [[nodiscard]] QuantXCore::utils::HttpTimeoutConfig timeouts() const {
+        std::lock_guard<std::mutex> lock(timeouts_mu_);
+        return timeouts_;
+    }
+
+    void cancel_all() noexcept {
+        cancellation_registry_.cancel_all();
     }
 
     [[nodiscard]] std::optional<QuantXCore::config::TradingConfig> trading_config() const noexcept {
@@ -607,8 +563,15 @@ public:
     }
 
 private:
+    static QuantXCore::utils::HttpTimeoutConfig validated_timeouts(
+        QuantXCore::utils::HttpTimeoutConfig cfg) {
+        QuantXCore::utils::validate_http_timeout_config(cfg);
+        return cfg;
+    }
+
     Impl(QuantXCore::config::TradingConfig config,
-         const QuantXCore::config::BinanceEndpoints& endpoints)
+         const QuantXCore::config::BinanceEndpoints& endpoints,
+         QuantXCore::utils::HttpTimeoutConfig timeouts)
         : trading_config_(config),
           host_(endpoints.rest.host),
           port_(endpoints.rest.port),
@@ -616,7 +579,7 @@ private:
           connect_host_(host_),
           connect_port_(port_),
           tls_host_(host_),
-          ioc_(),
+          timeouts_(validated_timeouts(timeouts)),
           ctx_(QuantXCore::utils::make_client_tls_context()) {}
 
     Impl(QuantXCore::config::TradingConfig config,
@@ -635,7 +598,16 @@ private:
           tls_host_(override_opts.tls_server_host.has_value()
                         ? std::move(*override_opts.tls_server_host)
                         : host_),
-          ioc_(),
+          timeouts_(validated_timeouts(
+              override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
+          test_hooks_{
+              override_opts.simulated_dns_delay,
+              override_opts.simulated_connect_delay,
+              std::move(override_opts.custom_dns_resolver),
+              override_opts.force_timeout_before_dns_completion,
+              override_opts.force_timeout_before_connect_completion,
+              override_opts.force_timeout_before_handshake_completion,
+          },
           ctx_(QuantXCore::utils::make_client_tls_context(QuantXCore::utils::TlsClientOptions{
               std::move(override_opts.ca_bundle_path),
               override_opts.use_system_ca,
@@ -648,18 +620,24 @@ private:
     std::string connect_host_;
     std::string connect_port_;
     std::string tls_host_;
-    net::io_context ioc_;
+    mutable std::mutex timeouts_mu_;
+    QuantXCore::utils::HttpTimeoutConfig timeouts_;
+    QuantXCore::utils::HttpsTransportTestHooks test_hooks_;
+    QuantXCore::utils::HttpCancellationRegistry cancellation_registry_;
+    QuantXCore::utils::DnsResolverService dns_resolver_;
     ssl::context ctx_;
 };
 
-BinanceRestClient::BinanceRestClient(QuantXCore::config::TradingConfig config)
-    : impl_(std::make_unique<Impl>(config)) {}
+BinanceRestClient::BinanceRestClient(QuantXCore::config::TradingConfig config,
+                                     QuantXCore::utils::HttpTimeoutConfig timeouts)
+    : impl_(std::make_unique<Impl>(config, timeouts)) {}
 
 BinanceRestClient::BinanceRestClient(std::string host,
                                      std::string port,
-                                     std::string depth_snapshot_path)
+                                     std::string depth_snapshot_path,
+                                     QuantXCore::utils::HttpTimeoutConfig timeouts)
     : impl_(std::make_unique<Impl>(
-          std::move(host), std::move(port), std::move(depth_snapshot_path))) {}
+          std::move(host), std::move(port), std::move(depth_snapshot_path), timeouts)) {}
 
 BinanceRestClient::BinanceRestClient(TestConstructorTag, std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
@@ -667,8 +645,20 @@ BinanceRestClient::BinanceRestClient(TestConstructorTag, std::unique_ptr<Impl> i
 BinanceRestClient::~BinanceRestClient() = default;
 
 DepthSnapshotResult BinanceRestClient::fetch_order_book_snapshot(
-    const std::string& symbol, int limit) {
-    return impl_->fetch_order_book_snapshot(symbol, limit);
+    const std::string& symbol, int limit, std::stop_token stop_token) {
+    return impl_->fetch_order_book_snapshot(symbol, limit, std::move(stop_token));
+}
+
+void BinanceRestClient::set_timeouts(QuantXCore::utils::HttpTimeoutConfig timeouts) {
+    impl_->set_timeouts(timeouts);
+}
+
+QuantXCore::utils::HttpTimeoutConfig BinanceRestClient::timeouts() const {
+    return impl_->timeouts();
+}
+
+void BinanceRestClient::cancel_all() noexcept {
+    impl_->cancel_all();
 }
 
 std::optional<QuantXCore::config::TradingConfig> BinanceRestClient::trading_config() const noexcept {

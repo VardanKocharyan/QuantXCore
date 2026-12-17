@@ -1,11 +1,13 @@
 #ifndef QUANTXCORE_BINANCE_OMS_CLIENT_HPP
 #define QUANTXCORE_BINANCE_OMS_CLIENT_HPP
 
+#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -16,11 +18,18 @@
 
 #include "QuantXCore/config/BinanceEndpoints.hpp"
 #include "QuantXCore/config/TradingConfig.hpp"
+#include "QuantXCore/utils/HttpTimeoutConfig.hpp"
+
+namespace QuantXCore::utils {
+class DnsResolverService;
+}
 
 namespace quantxcore::execution {
 
 /// Machine-readable error classification for OMS REST requests and payload parsing.
 enum class OmsErrorCode {
+    TimeoutError,       ///< Bounded DNS, connect, TLS handshake, HTTP write, or HTTP read timeout expired
+    CancelledError,     ///< Request cancelled via std::stop_token or client cancel_all()
     TlsError,           ///< TLS configuration, handshake, certificate, or hostname verification failure
     NetworkError,       ///< DNS resolution, TCP connect, or transport I/O failure
     HttpError,          ///< Non-200 HTTP status returned by the exchange
@@ -33,6 +42,10 @@ enum class OmsErrorCode {
 
 [[nodiscard]] constexpr std::string_view to_string(OmsErrorCode code) noexcept {
     switch (code) {
+        case OmsErrorCode::TimeoutError:
+            return "TimeoutError";
+        case OmsErrorCode::CancelledError:
+            return "CancelledError";
         case OmsErrorCode::TlsError:
             return "TlsError";
         case OmsErrorCode::NetworkError:
@@ -157,6 +170,7 @@ struct OrderResponse {
     double executed_qty{0.0};
     double cumulative_quote_qty{0.0};
     std::string raw_response;
+    std::optional<OmsError> error{std::nullopt};
 };
 
 class BinanceOmsClient;
@@ -171,6 +185,13 @@ struct OmsClientConnectionOverride {
     std::optional<std::string> tls_server_host = std::nullopt;
     std::optional<std::filesystem::path> ca_bundle_path = std::nullopt;
     bool use_system_ca{false};
+    std::optional<QuantXCore::utils::HttpTimeoutConfig> timeouts = std::nullopt;
+    std::optional<std::chrono::milliseconds> simulated_dns_delay = std::nullopt;
+    std::optional<std::chrono::milliseconds> simulated_connect_delay = std::nullopt;
+    std::shared_ptr<QuantXCore::utils::DnsResolverService> custom_dns_resolver{nullptr};
+    bool force_timeout_before_dns_completion{false};
+    bool force_timeout_before_connect_completion{false};
+    bool force_timeout_before_handshake_completion{false};
 };
 
 std::unique_ptr<BinanceOmsClient> make_binance_oms_client_for_test(
@@ -198,11 +219,13 @@ class BinanceOmsClient {
 public:
     BinanceOmsClient(std::string api_key,
                      std::string api_secret,
-                     QuantXCore::config::TradingConfig config = {});
+                     QuantXCore::config::TradingConfig config = {},
+                     QuantXCore::utils::HttpTimeoutConfig timeouts = {});
     BinanceOmsClient(std::string api_key,
                      std::string api_secret,
                      std::string host,
-                     std::string port);
+                     std::string port,
+                     QuantXCore::utils::HttpTimeoutConfig timeouts = {});
     template <typename Host>
         requires std::convertible_to<Host, std::string_view>
     BinanceOmsClient(std::string api_key,
@@ -215,17 +238,29 @@ public:
     ~BinanceOmsClient();
 
     // Send New Order (POST /api/v3/order)
-    OrderResponse place_order(const OrderRequest& req);
+    OrderResponse place_order(const OrderRequest& req, std::stop_token stop_token = {});
 
     // Cancel Order (DELETE /api/v3/order)
-    OrderResponse cancel_order(const std::string& symbol, int64_t order_id);
+    OrderResponse cancel_order(const std::string& symbol,
+                               int64_t order_id,
+                               std::stop_token stop_token = {});
 
     // Query Order Status (GET /api/v3/order)
-    OrderResponse query_order(const std::string& symbol, int64_t order_id);
+    OrderResponse query_order(const std::string& symbol,
+                              int64_t order_id,
+                              std::stop_token stop_token = {});
 
     // Get Account Balance (GET /api/v3/account) -> Returns requested asset free balance
     // or a structured OmsError on transport, HTTP, JSON, schema, numeric, or validation failure.
-    [[nodiscard]] BalanceResult get_account_balance(const std::string& asset = "USDT");
+    [[nodiscard]] BalanceResult get_account_balance(const std::string& asset = "USDT",
+                                                    std::stop_token stop_token = {});
+
+    void set_timeouts(QuantXCore::utils::HttpTimeoutConfig timeouts);
+    [[nodiscard]] QuantXCore::utils::HttpTimeoutConfig timeouts() const;
+
+    // Cancels all currently in-flight requests on this client instance without
+    // affecting subsequent requests.
+    void cancel_all() noexcept;
 
     [[nodiscard]] std::optional<QuantXCore::config::TradingConfig> trading_config() const noexcept;
 
