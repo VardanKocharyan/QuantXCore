@@ -707,10 +707,10 @@ TEST_F(BinanceOmsClientTlsTest, SpotProductionConfigUsesProductionHostForSniAndH
     EXPECT_EQ(server.observed_api_key(), "spot-prod-key");
 }
 
-// Verifies Futures Testnet endpoint resolution, TLS SNI/hostname verification, and HTTP Host
-// routing against a local TLS mock server. Does not validate Futures OMS order/account API
-// semantics (current OMS REST paths remain Spot-specific).
-TEST_F(BinanceOmsClientTlsTest, FuturesTestnetConfigUsesFuturesTestnetHostForSniAndHostHeader) {
+// MD-07.5: Futures Testnet TradingConfig resolves endpoint metadata cleanly at construction,
+// but all four OMS operations fail closed with OmsErrorCode::UnsupportedMarket before any
+// signing, retry, TCP connect, TLS handshake, or HTTP request.
+TEST_F(BinanceOmsClientTlsTest, FuturesTestnetConfigFailsClosedBeforeNetworkAccessForAllOmsOperations) {
     const auto leaf = make_test_leaf(
         trusted_ca_, "demo-fapi.binance.com", "DNS:demo-fapi.binance.com", 312);
     LocalTlsOmsServer server(leaf, sample_order_response());
@@ -725,29 +725,71 @@ TEST_F(BinanceOmsClientTlsTest, FuturesTestnetConfigUsesFuturesTestnetHostForSni
         QuantXCore::config::MarketType::UsdMFutures,
         QuantXCore::config::Environment::FuturesTestnet,
     };
+    const std::string canary_key = "futures-testnet-canary-key";
+    const std::string canary_secret = "futures-testnet-canary-secret";
     auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
-        "futures-testnet-key", "futures-testnet-secret", config, std::move(override_opts));
+        canary_key, canary_secret, config, std::move(override_opts));
 
     ASSERT_TRUE(client->trading_config().has_value());
     EXPECT_EQ(client->resolved_endpoint(),
               (QuantXCore::config::Endpoint{"demo-fapi.binance.com", "443"}));
 
-    const auto res = client->cancel_order("BTCUSDT", 42);
+    quantxcore::execution::OrderRequest req;
+    req.symbol = "BTCUSDT";
+    req.side = quantxcore::execution::OrderSide::BUY;
+    req.type = quantxcore::execution::OrderType::LIMIT;
+    req.quantity = 0.25;
+    req.price = 43000.0;
+    req.time_in_force = quantxcore::execution::TimeInForce::GTC;
+
+    const auto place_res = client->place_order(req);
+    const auto cancel_res = client->cancel_order("BTCUSDT", 42);
+    const auto query_res = client->query_order("BTCUSDT", 42);
+    const auto balance_res = client->get_account_balance("USDT");
     server.stop();
 
-    EXPECT_TRUE(res.success);
-    EXPECT_EQ(res.order_id, 42);
-    EXPECT_TRUE(server.http_request_received());
-    EXPECT_EQ(server.observed_method(), http::verb::delete_);
-    EXPECT_EQ(server.observed_sni(), "demo-fapi.binance.com");
-    EXPECT_EQ(server.observed_host_header(), "demo-fapi.binance.com");
-    EXPECT_EQ(server.observed_api_key(), "futures-testnet-key");
+    const auto verify_error = [&](const quantxcore::execution::OmsError& err) {
+        EXPECT_EQ(err.code, quantxcore::execution::OmsErrorCode::UnsupportedMarket);
+        EXPECT_EQ(err.field, "market_type");
+        EXPECT_EQ(err.attempts, 0u);
+        EXPECT_FALSE(err.http_status.has_value());
+        EXPECT_FALSE(err.exchange_code.has_value());
+        EXPECT_FALSE(err.http_category.has_value());
+        EXPECT_FALSE(err.retry_after.has_value());
+        EXPECT_FALSE(err.rate_limit.has_value());
+        EXPECT_NE(err.message.find("UsdMFutures"), std::string::npos);
+        EXPECT_EQ(err.message.find(canary_key), std::string::npos);
+        EXPECT_EQ(err.message.find(canary_secret), std::string::npos);
+    };
+
+    const auto verify_order_response = [&](const quantxcore::execution::OrderResponse& res) {
+        EXPECT_FALSE(res.success);
+        EXPECT_EQ(res.order_id, 0);
+        EXPECT_TRUE(res.status.empty());
+        EXPECT_DOUBLE_EQ(res.executed_qty, 0.0);
+        ASSERT_TRUE(res.error.has_value());
+        verify_error(*res.error);
+        EXPECT_EQ(res.raw_response, res.error->message);
+    };
+
+    verify_order_response(place_res);
+    verify_order_response(cancel_res);
+    verify_order_response(query_res);
+
+    ASSERT_TRUE(balance_res.has_error());
+    verify_error(balance_res.error());
+    EXPECT_EQ(*place_res.error, balance_res.error());
+    EXPECT_EQ(*cancel_res.error, balance_res.error());
+    EXPECT_EQ(*query_res.error, balance_res.error());
+
+    EXPECT_FALSE(server.accepted_connection());
+    EXPECT_FALSE(server.http_request_received());
 }
 
-// Verifies Futures Production endpoint resolution, TLS SNI/hostname verification, and HTTP Host
-// routing against a local TLS mock server. Does not validate Futures OMS order/account API
-// semantics (current OMS REST paths remain Spot-specific).
-TEST_F(BinanceOmsClientTlsTest, FuturesProductionConfigUsesFuturesProductionHostForSniAndHostHeader) {
+// MD-07.5: Futures Production TradingConfig resolves endpoint metadata cleanly at construction,
+// but all four OMS operations fail closed with OmsErrorCode::UnsupportedMarket before any
+// signing, retry, TCP connect, TLS handshake, or HTTP request.
+TEST_F(BinanceOmsClientTlsTest, FuturesProductionConfigFailsClosedBeforeNetworkAccessForAllOmsOperations) {
     const auto leaf = make_test_leaf(
         trusted_ca_, "fapi.binance.com", "DNS:fapi.binance.com", 313);
     LocalTlsOmsServer server(leaf, sample_order_response());
@@ -762,23 +804,57 @@ TEST_F(BinanceOmsClientTlsTest, FuturesProductionConfigUsesFuturesProductionHost
         QuantXCore::config::MarketType::UsdMFutures,
         QuantXCore::config::Environment::Production,
     };
+    const std::string canary_key = "futures-prod-canary-key";
+    const std::string canary_secret = "futures-prod-canary-secret";
     auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
-        "futures-prod-key", "futures-prod-secret", config, std::move(override_opts));
+        canary_key, canary_secret, config, std::move(override_opts));
 
     ASSERT_TRUE(client->trading_config().has_value());
     EXPECT_EQ(client->resolved_endpoint(),
               (QuantXCore::config::Endpoint{"fapi.binance.com", "443"}));
 
-    const auto res = client->query_order("BTCUSDT", 42);
+    quantxcore::execution::OrderRequest req;
+    req.symbol = "BTCUSDT";
+    req.side = quantxcore::execution::OrderSide::SELL;
+    req.type = quantxcore::execution::OrderType::MARKET;
+    req.quantity = 0.1;
+
+    const auto place_res = client->place_order(req);
+    const auto cancel_res = client->cancel_order("BTCUSDT", 42);
+    const auto query_res = client->query_order("BTCUSDT", 42);
+    const auto balance_res = client->get_account_balance("USDT");
     server.stop();
 
-    EXPECT_TRUE(res.success);
-    EXPECT_EQ(res.order_id, 42);
-    EXPECT_TRUE(server.http_request_received());
-    EXPECT_EQ(server.observed_method(), http::verb::get);
-    EXPECT_EQ(server.observed_sni(), "fapi.binance.com");
-    EXPECT_EQ(server.observed_host_header(), "fapi.binance.com");
-    EXPECT_EQ(server.observed_api_key(), "futures-prod-key");
+    const auto verify_error = [&](const quantxcore::execution::OmsError& err) {
+        EXPECT_EQ(err.code, quantxcore::execution::OmsErrorCode::UnsupportedMarket);
+        EXPECT_EQ(err.field, "market_type");
+        EXPECT_EQ(err.attempts, 0u);
+        EXPECT_FALSE(err.http_status.has_value());
+        EXPECT_FALSE(err.exchange_code.has_value());
+        EXPECT_FALSE(err.http_category.has_value());
+        EXPECT_FALSE(err.retry_after.has_value());
+        EXPECT_FALSE(err.rate_limit.has_value());
+        EXPECT_NE(err.message.find("UsdMFutures"), std::string::npos);
+        EXPECT_EQ(err.message.find(canary_key), std::string::npos);
+        EXPECT_EQ(err.message.find(canary_secret), std::string::npos);
+    };
+
+    for (const auto& res : {place_res, cancel_res, query_res}) {
+        EXPECT_FALSE(res.success);
+        EXPECT_EQ(res.order_id, 0);
+        ASSERT_TRUE(res.error.has_value());
+        verify_error(*res.error);
+        EXPECT_EQ(res.raw_response, res.error->message);
+    }
+
+    ASSERT_TRUE(balance_res.has_error());
+    verify_error(balance_res.error());
+    EXPECT_EQ(*place_res.error, balance_res.error());
+    EXPECT_EQ(*cancel_res.error, balance_res.error());
+    EXPECT_EQ(*query_res.error, balance_res.error());
+
+    EXPECT_FALSE(server.accepted_connection());
+    EXPECT_FALSE(server.http_request_received());
 }
 
 TEST_F(BinanceOmsClientTlsTest, InvalidTradingConfigThrowsBeforeTlsInitOrConnection) {
@@ -869,7 +945,7 @@ TEST_F(BinanceOmsClientTlsTest, RejectsProductionCertificateWhenConfiguredForSpo
     EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
 }
 
-TEST_F(BinanceOmsClientTlsTest, RejectsProductionCertificateWhenConfiguredForFuturesTestnet) {
+TEST_F(BinanceOmsClientTlsTest, FuturesTestnetConfigFailsClosedBeforeTlsHandshakeEvenWithMismatchedCertificate) {
     const auto leaf = make_test_leaf(
         trusted_ca_, "fapi.binance.com", "DNS:fapi.binance.com", 316);
     LocalTlsOmsServer server(leaf, sample_order_response());
@@ -888,12 +964,42 @@ TEST_F(BinanceOmsClientTlsTest, RejectsProductionCertificateWhenConfiguredForFut
         "futures-testnet-key", "futures-testnet-secret", config, std::move(override_opts));
 
     const auto res = client->query_order("BTCUSDT", 42);
+    server.stop();
+
+    EXPECT_FALSE(res.success);
+    EXPECT_EQ(res.order_id, 0);
+    ASSERT_TRUE(res.error.has_value());
+    EXPECT_EQ(res.error->code, quantxcore::execution::OmsErrorCode::UnsupportedMarket);
+    EXPECT_EQ(res.error->field, "market_type");
+    EXPECT_EQ(res.error->attempts, 0u);
+    EXPECT_FALSE(server.accepted_connection());
+    EXPECT_FALSE(server.http_request_received());
+}
+
+TEST_F(BinanceOmsClientTlsTest, CustomHostFuturesTestnetRejectsProductionCertificate) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "fapi.binance.com", "DNS:fapi.binance.com", 317);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "futures-testnet-key", "futures-testnet-secret", "demo-fapi.binance.com", "443",
+        std::move(override_opts));
+
+    const auto res = client->query_order("BTCUSDT", 42);
 
     EXPECT_TRUE(server.wait_for_handshake_failure(3s));
     server.stop();
 
     EXPECT_FALSE(res.success);
     EXPECT_EQ(res.order_id, 0);
+    ASSERT_TRUE(res.error.has_value());
+    EXPECT_EQ(res.error->code, quantxcore::execution::OmsErrorCode::TlsError);
     EXPECT_FALSE(server.http_request_received());
     EXPECT_EQ(server.observed_sni(), "demo-fapi.binance.com");
 }

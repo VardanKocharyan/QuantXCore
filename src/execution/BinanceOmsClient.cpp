@@ -511,6 +511,10 @@ public:
     }
 
     BalanceResult get_account_balance(const std::string& asset, std::stop_token stop_token) {
+        if (auto market_err = validate_supported_oms_market(); market_err.has_value()) {
+            return BalanceResult::failure(std::move(*market_err));
+        }
+
         if (!is_valid_asset_symbol(asset)) {
             return BalanceResult::failure(make_field_error(
                 OmsErrorCode::ValidationError,
@@ -653,11 +657,33 @@ private:
               override_opts.use_system_ca,
           })) {}
 
+    [[nodiscard]] std::optional<OmsError> validate_supported_oms_market() const {
+        if (!trading_config_.has_value() ||
+            trading_config_->market_type == QuantXCore::config::MarketType::Spot) {
+            return std::nullopt;
+        }
+        std::string message =
+            "BinanceOmsClient only supports Spot OMS endpoints (/api/v3/order, /api/v3/account); ";
+        if (trading_config_->market_type == QuantXCore::config::MarketType::UsdMFutures) {
+            message += "MarketType::UsdMFutures OMS operations are not implemented";
+        } else {
+            message += "configured MarketType is not supported for OMS operations";
+        }
+        return make_field_error(
+            OmsErrorCode::UnsupportedMarket,
+            std::move(message),
+            "market_type");
+    }
+
     template <typename TargetBuilder>
     OmsResult<SignedResponsePayload> send_signed_request(http::verb method,
                                                          TargetBuilder&& build_target,
                                                          bool retry_eligible,
                                                          std::stop_token stop_token) {
+        if (auto market_err = validate_supported_oms_market(); market_err.has_value()) {
+            return OmsResult<SignedResponsePayload>::failure(std::move(*market_err));
+        }
+
         try {
             const auto current_timeouts = timeouts();
             const auto current_policy = retry_policy();

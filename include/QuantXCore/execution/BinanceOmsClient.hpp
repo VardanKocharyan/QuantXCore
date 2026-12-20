@@ -39,6 +39,7 @@ enum class OmsErrorCode {
     AssetNotFound,      ///< Valid balances payload, but requested asset is absent
     NumericParseError,  ///< Malformed numeric text, trailing characters, overflow/underflow, NaN, or infinity
     ValidationError,    ///< Validly parsed values violating semantic constraints (e.g. negative balance or invalid asset)
+    UnsupportedMarket,  ///< Requested OMS operation is not supported for the configured MarketType
 };
 
 [[nodiscard]] constexpr std::string_view to_string(OmsErrorCode code) noexcept {
@@ -63,11 +64,13 @@ enum class OmsErrorCode {
             return "NumericParseError";
         case OmsErrorCode::ValidationError:
             return "ValidationError";
+        case OmsErrorCode::UnsupportedMarket:
+            return "UnsupportedMarket";
     }
     return "Unknown";
 }
 
-/// Structured error returned by BinanceOmsClient balance operations and parsers.
+/// Structured error returned by BinanceOmsClient operations and parsers.
 struct OmsError {
     OmsErrorCode code{OmsErrorCode::NetworkError};
     std::string message;
@@ -217,10 +220,14 @@ std::unique_ptr<BinanceOmsClient> make_binance_oms_client_for_test(
 
 // Binance REST OMS client with centralized endpoint resolution and MD-06 TLS verification.
 //
-// Note: Constructing with a Futures TradingConfig resolves the Futures REST host/port
-// and TLS SNI/hostname verification target via BinanceEndpoints, but does not imply
-// Futures OMS order/account API support. Current REST paths remain Spot-specific
-// (/api/v3/order, /api/v3/account) until dedicated Futures OMS support is implemented.
+// Market support (MD-07.5):
+// - Spot TradingConfig (SpotTestnet, Production) and custom-host constructors execute
+//   Spot REST OMS operations (/api/v3/order, /api/v3/account).
+// - Constructing with a valid MarketType::UsdMFutures TradingConfig succeeds and resolves
+//   the Futures REST endpoint metadata via BinanceEndpoints (trading_config(),
+//   resolved_endpoint()), but all OMS operations (place_order, cancel_order, query_order,
+//   get_account_balance) fail closed at operation time with OmsErrorCode::UnsupportedMarket
+//   (field="market_type", attempts=0) before signing, retry, DNS, TCP, TLS, or HTTP I/O.
 class BinanceOmsClient {
 public:
     BinanceOmsClient(std::string api_key,
@@ -245,21 +252,25 @@ public:
                            "443") {}
     ~BinanceOmsClient();
 
-    // Send New Order (POST /api/v3/order)
+    // Send New Order (POST /api/v3/order).
+    // Fails closed with OmsErrorCode::UnsupportedMarket when configured for MarketType::UsdMFutures.
     OrderResponse place_order(const OrderRequest& req, std::stop_token stop_token = {});
 
-    // Cancel Order (DELETE /api/v3/order)
+    // Cancel Order (DELETE /api/v3/order).
+    // Fails closed with OmsErrorCode::UnsupportedMarket when configured for MarketType::UsdMFutures.
     OrderResponse cancel_order(const std::string& symbol,
                                int64_t order_id,
                                std::stop_token stop_token = {});
 
-    // Query Order Status (GET /api/v3/order)
+    // Query Order Status (GET /api/v3/order).
+    // Fails closed with OmsErrorCode::UnsupportedMarket when configured for MarketType::UsdMFutures.
     OrderResponse query_order(const std::string& symbol,
                               int64_t order_id,
                               std::stop_token stop_token = {});
 
     // Get Account Balance (GET /api/v3/account) -> Returns requested asset free balance
-    // or a structured OmsError on transport, HTTP, JSON, schema, numeric, or validation failure.
+    // or a structured OmsError on unsupported market, transport, HTTP, JSON, schema,
+    // numeric, or validation failure.
     [[nodiscard]] BalanceResult get_account_balance(const std::string& asset = "USDT",
                                                     std::stop_token stop_token = {});
 
