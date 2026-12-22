@@ -21,6 +21,7 @@ add_executable(quantxcore_unit_tests
     orderbook_test.cpp
     binance_oms_test.cpp
     binance_oms_balance_test.cpp
+    binance_oms_order_parser_test.cpp
     binance_oms_tls_test.cpp
     http_timeout_cancellation_test.cpp
     http_retry_rate_limit_test.cpp

@@ -439,7 +439,7 @@ const std::string kValidAccountBody =
     R"({"balances":[{"asset":"USDT","free":"1234.56","locked":"0.00"}]})";
 
 const std::string kValidOrderBody =
-    R"({"symbol":"BTCUSDT","orderId":42,"status":"NEW","executedQty":"0.00000000"})";
+    R"({"symbol":"BTCUSDT","orderId":42,"clientOrderId":"cid-retry-42","status":"NEW","executedQty":"0.00000000","cummulativeQuoteQty":"0.00000000"})";
 
 std::string extract_query_param(std::string_view target, std::string_view key) {
     const auto qpos = target.find('?');

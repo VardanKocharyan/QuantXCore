@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -14,6 +15,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -380,7 +383,7 @@ protected:
     }
 
     static std::string sample_order_response() {
-        return R"({"orderId":42,"status":"FILLED","executedQty":"0.25"})";
+        return R"({"orderId":42,"clientOrderId":"cid-tls-42","status":"FILLED","executedQty":"0.25","cummulativeQuoteQty":"10750.50"})";
     }
 
     std::filesystem::path temp_dir_;
@@ -410,9 +413,13 @@ TEST_F(BinanceOmsClientTlsTest, HandshakeSucceedsWithTrustedCaAndMatchingHostnam
     server.stop();
 
     EXPECT_TRUE(res.success);
+    EXPECT_FALSE(res.error.has_value());
     EXPECT_EQ(res.order_id, 42);
+    EXPECT_EQ(res.client_order_id, "cid-tls-42");
     EXPECT_EQ(res.status, "FILLED");
     EXPECT_DOUBLE_EQ(res.executed_qty, 0.25);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 10750.50);
+    EXPECT_EQ(res.raw_response, sample_order_response());
 
     EXPECT_TRUE(server.http_request_received());
     EXPECT_EQ(server.observed_method(), http::verb::get);
@@ -448,7 +455,13 @@ TEST_F(BinanceOmsClientTlsTest, CustomEndpointHostnameUsesActualEndpointForSniAn
     server.stop();
 
     EXPECT_TRUE(res.success);
+    EXPECT_FALSE(res.error.has_value());
     EXPECT_EQ(res.order_id, 42);
+    EXPECT_EQ(res.client_order_id, "cid-tls-42");
+    EXPECT_EQ(res.status, "FILLED");
+    EXPECT_DOUBLE_EQ(res.executed_qty, 0.25);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 10750.50);
+    EXPECT_EQ(res.raw_response, sample_order_response());
     EXPECT_TRUE(server.http_request_received());
     EXPECT_EQ(server.observed_method(), http::verb::post);
     EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
@@ -474,7 +487,13 @@ TEST_F(BinanceOmsClientTlsTest, FuturesEndpointHostnameUsesActualEndpointForSniA
     server.stop();
 
     EXPECT_TRUE(res.success);
+    EXPECT_FALSE(res.error.has_value());
     EXPECT_EQ(res.order_id, 42);
+    EXPECT_EQ(res.client_order_id, "cid-tls-42");
+    EXPECT_EQ(res.status, "FILLED");
+    EXPECT_DOUBLE_EQ(res.executed_qty, 0.25);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 10750.50);
+    EXPECT_EQ(res.raw_response, sample_order_response());
     EXPECT_TRUE(server.http_request_received());
     EXPECT_EQ(server.observed_method(), http::verb::delete_);
     EXPECT_EQ(server.observed_sni(), "fapi.binance.com");
@@ -623,7 +642,13 @@ TEST_F(BinanceOmsClientTlsTest, IpLiteralEndpointOmitsSniAndVerifiesIpSan) {
     server.stop();
 
     EXPECT_TRUE(res.success);
+    EXPECT_FALSE(res.error.has_value());
     EXPECT_EQ(res.order_id, 42);
+    EXPECT_EQ(res.client_order_id, "cid-tls-42");
+    EXPECT_EQ(res.status, "FILLED");
+    EXPECT_DOUBLE_EQ(res.executed_qty, 0.25);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 10750.50);
+    EXPECT_EQ(res.raw_response, sample_order_response());
     EXPECT_TRUE(server.http_request_received());
     EXPECT_TRUE(server.observed_sni().empty());
 }
@@ -654,9 +679,13 @@ TEST_F(BinanceOmsClientTlsTest, SpotTestnetConfigUsesTestnetHostForSniAndHostHea
     server.stop();
 
     EXPECT_TRUE(res.success);
+    EXPECT_FALSE(res.error.has_value());
     EXPECT_EQ(res.order_id, 42);
+    EXPECT_EQ(res.client_order_id, "cid-tls-42");
     EXPECT_EQ(res.status, "FILLED");
     EXPECT_DOUBLE_EQ(res.executed_qty, 0.25);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 10750.50);
+    EXPECT_EQ(res.raw_response, sample_order_response());
     EXPECT_TRUE(server.http_request_received());
     EXPECT_EQ(server.observed_method(), http::verb::get);
     EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
@@ -699,7 +728,13 @@ TEST_F(BinanceOmsClientTlsTest, SpotProductionConfigUsesProductionHostForSniAndH
     server.stop();
 
     EXPECT_TRUE(res.success);
+    EXPECT_FALSE(res.error.has_value());
     EXPECT_EQ(res.order_id, 42);
+    EXPECT_EQ(res.client_order_id, "cid-tls-42");
+    EXPECT_EQ(res.status, "FILLED");
+    EXPECT_DOUBLE_EQ(res.executed_qty, 0.25);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 10750.50);
+    EXPECT_EQ(res.raw_response, sample_order_response());
     EXPECT_TRUE(server.http_request_received());
     EXPECT_EQ(server.observed_method(), http::verb::post);
     EXPECT_EQ(server.observed_sni(), "api.binance.com");
@@ -1002,4 +1037,356 @@ TEST_F(BinanceOmsClientTlsTest, CustomHostFuturesTestnetRejectsProductionCertifi
     EXPECT_EQ(res.error->code, quantxcore::execution::OmsErrorCode::TlsError);
     EXPECT_FALSE(server.http_request_received());
     EXPECT_EQ(server.observed_sni(), "demo-fapi.binance.com");
+}
+
+namespace {
+
+struct ScriptedTlsOrderReply {
+    http::status status{http::status::ok};
+    std::string body;
+    std::vector<std::pair<std::string, std::string>> headers;
+};
+
+class ScriptedMultiReplyTlsOmsServer {
+public:
+    ScriptedMultiReplyTlsOmsServer(const TestCertKeyPair& leaf,
+                                   std::vector<ScriptedTlsOrderReply> replies)
+        : ssl_ctx_(ssl::context::tls_server),
+          acceptor_(ioc_, tcp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0)),
+          replies_(replies.begin(), replies.end()) {
+        const std::string cert_pem = cert_to_pem(leaf.cert.get());
+        const std::string key_pem = key_to_pem(leaf.key.get());
+        ssl_ctx_.use_certificate_chain(asio::buffer(cert_pem));
+        ssl_ctx_.use_private_key(asio::buffer(key_pem), ssl::context::pem);
+
+        port_ = acceptor_.local_endpoint().port();
+        thread_ = std::thread([this] { run(); });
+    }
+
+    ~ScriptedMultiReplyTlsOmsServer() { stop(); }
+
+    ScriptedMultiReplyTlsOmsServer(const ScriptedMultiReplyTlsOmsServer&) = delete;
+    ScriptedMultiReplyTlsOmsServer& operator=(const ScriptedMultiReplyTlsOmsServer&) = delete;
+
+    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+
+    void stop() {
+        if (stopped_.exchange(true)) {
+            return;
+        }
+        asio::post(ioc_, [this] {
+            boost::system::error_code ec;
+            acceptor_.close(ec);
+        });
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    [[nodiscard]] std::size_t request_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return request_count_;
+    }
+
+private:
+    void run() {
+        start_accept();
+        ioc_.run();
+    }
+
+    void start_accept() {
+        acceptor_.async_accept([this](boost::system::error_code ec, tcp::socket socket) {
+            if (ec) {
+                return;
+            }
+            handle_client(std::move(socket));
+            if (!stopped_.load()) {
+                start_accept();
+            }
+        });
+    }
+
+    void handle_client(tcp::socket socket) {
+        boost::system::error_code ec;
+        beast::ssl_stream<beast::tcp_stream> stream(std::move(socket), ssl_ctx_);
+        beast::get_lowest_layer(stream).expires_after(3s);
+
+        stream.handshake(ssl::stream_base::server, ec);
+        if (ec) {
+            return;
+        }
+
+        beast::flat_buffer req_buf;
+        http::request<http::string_body> req;
+        http::read(stream, req_buf, req, ec);
+        if (ec) {
+            return;
+        }
+
+        ScriptedTlsOrderReply reply;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++request_count_;
+            if (!replies_.empty()) {
+                reply = replies_.front();
+                if (replies_.size() > 1) {
+                    replies_.pop_front();
+                }
+            } else {
+                reply.status = http::status::internal_server_error;
+                reply.body = R"({"code":-1000,"msg":"No scripted reply"})";
+            }
+        }
+
+        http::response<http::string_body> res{reply.status, req.version()};
+        res.set(http::field::content_type, "application/json");
+        for (const auto& [name, value] : reply.headers) {
+            res.set(name, value);
+        }
+        res.body() = reply.body;
+        res.prepare_payload();
+
+        http::write(stream, res, ec);
+        stream.shutdown(ec);
+    }
+
+    asio::io_context ioc_;
+    ssl::context ssl_ctx_;
+    tcp::acceptor acceptor_;
+    std::uint16_t port_{0};
+    std::atomic<bool> stopped_{false};
+    std::thread thread_;
+
+    mutable std::mutex mu_;
+    std::deque<ScriptedTlsOrderReply> replies_;
+    std::size_t request_count_{0};
+};
+
+} // namespace
+
+TEST_F(BinanceOmsClientTlsTest, PlaceOrderHttp200ParseFailureIsAtomicAndPreservesRawAndMetadata) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 318);
+    const std::string bad_body =
+        R"({"orderId":501,"status":"FILLED","executedQty":"0.5","clientOrderId":"cid-501"})";
+    ScriptedMultiReplyTlsOmsServer server(
+        leaf,
+        {ScriptedTlsOrderReply{
+            http::status::ok,
+            bad_body,
+            {{"X-MBX-USED-WEIGHT-1M", "42"}, {"X-MBX-ORDER-COUNT-10S", "3"}},
+        }});
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-testnet-key", "spot-testnet-secret", config, std::move(override_opts));
+
+    quantxcore::execution::OrderRequest req;
+    req.symbol = "BTCUSDT";
+    req.side = quantxcore::execution::OrderSide::BUY;
+    req.type = quantxcore::execution::OrderType::LIMIT;
+    req.quantity = 0.5;
+    req.price = 43000.0;
+    req.time_in_force = quantxcore::execution::TimeInForce::GTC;
+
+    const auto res = client->place_order(req);
+    server.stop();
+
+    EXPECT_FALSE(res.success);
+    EXPECT_EQ(res.order_id, 0);
+    EXPECT_TRUE(res.client_order_id.empty());
+    EXPECT_TRUE(res.status.empty());
+    EXPECT_DOUBLE_EQ(res.executed_qty, 0.0);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 0.0);
+    EXPECT_EQ(res.raw_response, bad_body);
+
+    ASSERT_TRUE(res.error.has_value());
+    EXPECT_EQ(res.error->code, quantxcore::execution::OmsErrorCode::SchemaError);
+    EXPECT_EQ(res.error->field, "cummulativeQuoteQty");
+    EXPECT_EQ(res.error->attempts, 1u);
+    EXPECT_FALSE(res.error->http_status.has_value());
+    EXPECT_FALSE(res.error->exchange_code.has_value());
+    EXPECT_FALSE(res.error->http_category.has_value());
+    EXPECT_FALSE(res.error->retry_after.has_value());
+    ASSERT_TRUE(res.error->rate_limit.has_value());
+    EXPECT_EQ(res.error->rate_limit->used_weight_1m, 42u);
+    EXPECT_EQ(res.error->rate_limit->order_count_10s, 3u);
+    EXPECT_EQ(server.request_count(), 1u);
+}
+
+TEST_F(BinanceOmsClientTlsTest, CancelOrderHttp200MalformedJsonPreservesRawAndMetadata) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 319);
+    const std::string bad_body = R"({"orderId":502,"status":"CANCELED")";
+    ScriptedMultiReplyTlsOmsServer server(
+        leaf,
+        {ScriptedTlsOrderReply{
+            http::status::ok,
+            bad_body,
+            {{"X-MBX-USED-WEIGHT-1M", "17"}},
+        }});
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-testnet-key", "spot-testnet-secret", config, std::move(override_opts));
+
+    const auto res = client->cancel_order("BTCUSDT", 502);
+    server.stop();
+
+    EXPECT_FALSE(res.success);
+    EXPECT_EQ(res.order_id, 0);
+    EXPECT_TRUE(res.client_order_id.empty());
+    EXPECT_TRUE(res.status.empty());
+    EXPECT_DOUBLE_EQ(res.executed_qty, 0.0);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 0.0);
+    EXPECT_EQ(res.raw_response, bad_body);
+
+    ASSERT_TRUE(res.error.has_value());
+    EXPECT_EQ(res.error->code, quantxcore::execution::OmsErrorCode::JsonParseError);
+    EXPECT_FALSE(res.error->field.has_value());
+    EXPECT_EQ(res.error->attempts, 1u);
+    EXPECT_FALSE(res.error->http_status.has_value());
+    EXPECT_FALSE(res.error->exchange_code.has_value());
+    EXPECT_FALSE(res.error->http_category.has_value());
+    EXPECT_FALSE(res.error->retry_after.has_value());
+    ASSERT_TRUE(res.error->rate_limit.has_value());
+    EXPECT_EQ(res.error->rate_limit->used_weight_1m, 17u);
+    EXPECT_EQ(server.request_count(), 1u);
+}
+
+TEST_F(BinanceOmsClientTlsTest, QueryOrderRetryAttachesAttemptsAndRateLimitToParseFailure) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 320);
+    const std::string bad_body =
+        R"({"orderId":503,"clientOrderId":"cid-503","status":"FILLED","executedQty":"0.25","cummulativeQuoteQty":"-1.0"})";
+    ScriptedMultiReplyTlsOmsServer server(
+        leaf,
+        {
+            ScriptedTlsOrderReply{
+                http::status::service_unavailable,
+                R"({"code":-1001,"msg":"Temporary overload"})",
+                {{"X-MBX-USED-WEIGHT-1M", "10"}},
+            },
+            ScriptedTlsOrderReply{
+                http::status::ok,
+                bad_body,
+                {{"X-MBX-USED-WEIGHT-1M", "99"}, {"X-MBX-ORDER-COUNT-10S", "5"}},
+            },
+        });
+
+    QuantXCore::utils::HttpRetryPolicy retry_policy;
+    retry_policy.max_retries = 2;
+    retry_policy.base_backoff = 1ms;
+    retry_policy.max_backoff = 5ms;
+    retry_policy.jitter_ratio = 0.0;
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+    override_opts.retry_policy = retry_policy;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-testnet-key", "spot-testnet-secret", config, std::move(override_opts));
+
+    const auto res = client->query_order("BTCUSDT", 503);
+    server.stop();
+
+    EXPECT_FALSE(res.success);
+    EXPECT_EQ(res.order_id, 0);
+    EXPECT_TRUE(res.client_order_id.empty());
+    EXPECT_TRUE(res.status.empty());
+    EXPECT_DOUBLE_EQ(res.executed_qty, 0.0);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 0.0);
+    EXPECT_EQ(res.raw_response, bad_body);
+
+    ASSERT_TRUE(res.error.has_value());
+    EXPECT_EQ(res.error->code, quantxcore::execution::OmsErrorCode::ValidationError);
+    EXPECT_EQ(res.error->field, "cummulativeQuoteQty");
+    EXPECT_EQ(res.error->attempts, 2u);
+    EXPECT_FALSE(res.error->http_status.has_value());
+    EXPECT_FALSE(res.error->exchange_code.has_value());
+    EXPECT_FALSE(res.error->http_category.has_value());
+    EXPECT_FALSE(res.error->retry_after.has_value());
+    ASSERT_TRUE(res.error->rate_limit.has_value());
+    EXPECT_EQ(res.error->rate_limit->used_weight_1m, 99u);
+    EXPECT_EQ(res.error->rate_limit->order_count_10s, 5u);
+    EXPECT_EQ(server.request_count(), 2u);
+}
+
+TEST_F(BinanceOmsClientTlsTest, QueryOrderRetrySucceedsWithFullParsedFieldsAndVerbatimRaw) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 321);
+    const std::string good_body =
+        R"({"orderId":504,"clientOrderId":"cid-504","status":"FILLED","executedQty":"0.75","cummulativeQuoteQty":"32250.00"})";
+    ScriptedMultiReplyTlsOmsServer server(
+        leaf,
+        {
+            ScriptedTlsOrderReply{
+                http::status::service_unavailable,
+                R"({"code":-1001,"msg":"Temporary overload"})",
+                {},
+            },
+            ScriptedTlsOrderReply{
+                http::status::ok,
+                good_body,
+                {{"X-MBX-USED-WEIGHT-1M", "12"}},
+            },
+        });
+
+    QuantXCore::utils::HttpRetryPolicy retry_policy;
+    retry_policy.max_retries = 2;
+    retry_policy.base_backoff = 1ms;
+    retry_policy.max_backoff = 5ms;
+    retry_policy.jitter_ratio = 0.0;
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+    override_opts.retry_policy = retry_policy;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-testnet-key", "spot-testnet-secret", config, std::move(override_opts));
+
+    const auto res = client->query_order("BTCUSDT", 504);
+    server.stop();
+
+    EXPECT_TRUE(res.success);
+    EXPECT_FALSE(res.error.has_value());
+    EXPECT_EQ(res.order_id, 504);
+    EXPECT_EQ(res.client_order_id, "cid-504");
+    EXPECT_EQ(res.status, "FILLED");
+    EXPECT_DOUBLE_EQ(res.executed_qty, 0.75);
+    EXPECT_DOUBLE_EQ(res.cumulative_quote_qty, 32250.00);
+    EXPECT_EQ(res.raw_response, good_body);
+    EXPECT_EQ(server.request_count(), 2u);
 }

@@ -461,7 +461,7 @@ const std::string kValidBalanceJson =
     R"({"balances":[{"asset":"USDT","free":"1234.56","locked":"0.00"}]})";
 
 const std::string kValidOrderJson =
-    R"({"orderId":987654,"status":"NEW","executedQty":"0.00000000"})";
+    R"({"orderId":987654,"clientOrderId":"cid-timeout-987654","status":"NEW","executedQty":"0.00000000","cummulativeQuoteQty":"0.00000000"})";
 
 class HttpTimeoutCancellationFixture : public ::testing::Test {
 protected:

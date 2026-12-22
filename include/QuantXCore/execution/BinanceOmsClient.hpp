@@ -181,6 +181,15 @@ struct OrderResponse {
     std::optional<OmsError> error{std::nullopt};
 };
 
+/// Atomically parses and validates a Binance Spot order response JSON object.
+/// On failure, all parsed response fields remain default-initialized and `error`
+/// describes the exact failure classification and field.
+[[nodiscard]] OrderResponse parse_order_response(const nlohmann::json& data);
+
+/// Atomically parses and validates a raw Binance Spot order JSON response string.
+/// Preserves `payload` verbatim in `raw_response` on both success and failure.
+[[nodiscard]] OrderResponse parse_order_response_json(std::string_view payload);
+
 class BinanceOmsClient;
 
 namespace detail {

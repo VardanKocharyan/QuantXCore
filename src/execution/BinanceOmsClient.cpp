@@ -46,11 +46,11 @@ std::string format_double(double val, int precision = 8) {
     return str;
 }
 
-[[nodiscard]] bool is_valid_asset_symbol(std::string_view asset) noexcept {
-    if (asset.empty()) {
+[[nodiscard]] bool is_printable_non_whitespace_ascii(std::string_view text) noexcept {
+    if (text.empty()) {
         return false;
     }
-    for (const char c : asset) {
+    for (const char c : text) {
         const auto uc = static_cast<unsigned char>(c);
         // Require printable non-whitespace ASCII (0x21-0x7E).
         if (uc <= 0x20U || uc >= 0x7FU) {
@@ -58,6 +58,24 @@ std::string format_double(double val, int precision = 8) {
         }
     }
     return true;
+}
+
+[[nodiscard]] bool is_printable_ascii(std::string_view text) noexcept {
+    if (text.empty()) {
+        return false;
+    }
+    for (const char c : text) {
+        const auto uc = static_cast<unsigned char>(c);
+        // Require printable ASCII (0x20-0x7E).
+        if (uc < 0x20U || uc >= 0x7FU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool is_valid_asset_symbol(std::string_view asset) noexcept {
+    return is_printable_non_whitespace_ascii(asset);
 }
 
 [[nodiscard]] std::string bound_error_snippet(std::string_view text) {
@@ -131,6 +149,58 @@ std::string format_double(double val, int precision = 8) {
 
     out = parsed;
     return true;
+}
+
+[[nodiscard]] bool read_positive_int64_field(
+    const nlohmann::json& value,
+    std::string_view field,
+    std::int64_t& out,
+    OmsError& error) {
+    if (value.is_number_unsigned()) {
+        const auto raw = value.get<std::uint64_t>();
+        if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            error = make_field_error(
+                OmsErrorCode::NumericParseError,
+                std::string(field) + " exceeds int64_t range",
+                std::string(field));
+            return false;
+        }
+        if (raw == 0U) {
+            error = make_field_error(
+                OmsErrorCode::ValidationError,
+                std::string(field) + " must be strictly positive",
+                std::string(field));
+            return false;
+        }
+        out = static_cast<std::int64_t>(raw);
+        return true;
+    }
+    if (value.is_number_integer()) {
+        const auto raw = value.get<std::int64_t>();
+        if (raw <= 0) {
+            error = make_field_error(
+                OmsErrorCode::ValidationError,
+                std::string(field) + " must be strictly positive",
+                std::string(field));
+            return false;
+        }
+        out = raw;
+        return true;
+    }
+    error = make_field_error(
+        OmsErrorCode::SchemaError,
+        std::string(field) + " must be an integer",
+        std::string(field));
+    return false;
+}
+
+[[nodiscard]] OrderResponse make_failed_order_response(
+    OmsError error, std::string raw_response = {}) {
+    OrderResponse res;
+    res.success = false;
+    res.raw_response = std::move(raw_response);
+    res.error = std::move(error);
+    return res;
 }
 
 [[nodiscard]] constexpr OmsErrorCode map_transport_error_code(
@@ -338,6 +408,156 @@ BalanceResult parse_account_balance_json(std::string_view payload, std::string_v
             std::nullopt,
             std::nullopt,
         });
+    }
+}
+
+OrderResponse parse_order_response(const nlohmann::json& data) {
+    if (!data.is_object()) {
+        return make_failed_order_response(OmsError{
+            OmsErrorCode::SchemaError,
+            "Order response root must be a JSON object",
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+        });
+    }
+
+    const auto order_id_it = data.find("orderId");
+    if (order_id_it == data.end()) {
+        return make_failed_order_response(make_field_error(
+            OmsErrorCode::SchemaError,
+            "Order response is missing required field 'orderId'",
+            "orderId"));
+    }
+    std::int64_t parsed_order_id = 0;
+    OmsError field_err;
+    if (!read_positive_int64_field(*order_id_it, "orderId", parsed_order_id, field_err)) {
+        return make_failed_order_response(std::move(field_err));
+    }
+
+    const auto status_it = data.find("status");
+    if (status_it == data.end()) {
+        return make_failed_order_response(make_field_error(
+            OmsErrorCode::SchemaError,
+            "Order response is missing required field 'status'",
+            "status"));
+    }
+    if (!status_it->is_string()) {
+        return make_failed_order_response(make_field_error(
+            OmsErrorCode::SchemaError,
+            "status must be a string",
+            "status"));
+    }
+    const std::string& parsed_status = status_it->get_ref<const std::string&>();
+    if (!is_printable_non_whitespace_ascii(parsed_status)) {
+        return make_failed_order_response(make_field_error(
+            OmsErrorCode::ValidationError,
+            "status must be a non-empty printable non-whitespace ASCII token",
+            "status"));
+    }
+
+    const auto executed_qty_it = data.find("executedQty");
+    if (executed_qty_it == data.end()) {
+        return make_failed_order_response(make_field_error(
+            OmsErrorCode::SchemaError,
+            "Order response is missing required field 'executedQty'",
+            "executedQty"));
+    }
+    double parsed_executed_qty = 0.0;
+    if (!read_non_negative_decimal_string(
+            *executed_qty_it, "executedQty", parsed_executed_qty, field_err)) {
+        return make_failed_order_response(std::move(field_err));
+    }
+
+    const auto client_order_id_it = data.find("clientOrderId");
+    if (client_order_id_it == data.end()) {
+        return make_failed_order_response(make_field_error(
+            OmsErrorCode::SchemaError,
+            "Order response is missing required field 'clientOrderId'",
+            "clientOrderId"));
+    }
+    if (!client_order_id_it->is_string()) {
+        return make_failed_order_response(make_field_error(
+            OmsErrorCode::SchemaError,
+            "clientOrderId must be a string",
+            "clientOrderId"));
+    }
+    const std::string& parsed_client_order_id = client_order_id_it->get_ref<const std::string&>();
+    if (!is_printable_ascii(parsed_client_order_id)) {
+        return make_failed_order_response(make_field_error(
+            OmsErrorCode::ValidationError,
+            "clientOrderId must be a non-empty printable ASCII string",
+            "clientOrderId"));
+    }
+
+    const auto cumulative_quote_qty_it = data.find("cummulativeQuoteQty");
+    if (cumulative_quote_qty_it == data.end()) {
+        return make_failed_order_response(make_field_error(
+            OmsErrorCode::SchemaError,
+            "Order response is missing required field 'cummulativeQuoteQty'",
+            "cummulativeQuoteQty"));
+    }
+    double parsed_cumulative_quote_qty = 0.0;
+    if (!read_non_negative_decimal_string(
+            *cumulative_quote_qty_it,
+            "cummulativeQuoteQty",
+            parsed_cumulative_quote_qty,
+            field_err)) {
+        return make_failed_order_response(std::move(field_err));
+    }
+
+    OrderResponse res;
+    res.success = true;
+    res.order_id = parsed_order_id;
+    res.client_order_id = parsed_client_order_id;
+    res.status = parsed_status;
+    res.executed_qty = parsed_executed_qty;
+    res.cumulative_quote_qty = parsed_cumulative_quote_qty;
+    return res;
+}
+
+OrderResponse parse_order_response_json(std::string_view payload) {
+    if (payload.empty()) {
+        return make_failed_order_response(
+            OmsError{
+                OmsErrorCode::JsonParseError,
+                "Empty order response body",
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+            },
+            std::string(payload));
+    }
+
+    try {
+        const auto parsed = nlohmann::json::parse(payload.begin(), payload.end(), nullptr, false);
+        if (parsed.is_discarded()) {
+            return make_failed_order_response(
+                OmsError{
+                    OmsErrorCode::JsonParseError,
+                    "Malformed JSON in order response body",
+                    std::nullopt,
+                    std::nullopt,
+                    std::nullopt,
+                },
+                std::string(payload));
+        }
+
+        OrderResponse res = parse_order_response(parsed);
+        res.raw_response = std::string(payload);
+        return res;
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const std::exception& e) {
+        return make_failed_order_response(
+            OmsError{
+                OmsErrorCode::JsonParseError,
+                std::string("Failed to parse order response JSON: ") + e.what(),
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+            },
+            std::string(payload));
     }
 }
 
@@ -757,40 +977,20 @@ private:
                                     TargetBuilder&& build_target,
                                     bool retry_eligible,
                                     std::stop_token stop_token) {
-        OrderResponse res_out;
-        std::uint32_t attempts = 0;
-        std::optional<QuantXCore::utils::RateLimitInfo> rate_limit;
-        try {
-            const auto payload_res = send_signed_request(
-                method, std::forward<TargetBuilder>(build_target), retry_eligible, std::move(stop_token));
-            if (!payload_res.ok()) {
-                res_out.success = false;
-                res_out.error = payload_res.error();
-                res_out.raw_response = payload_res.error().message;
-                return res_out;
-            }
-
-            attempts = payload_res.value().attempts;
-            rate_limit = payload_res.value().rate_limit;
-            res_out.raw_response = payload_res.value().body;
-            auto json = nlohmann::json::parse(res_out.raw_response);
-            res_out.success = true;
-            if (json.contains("orderId")) res_out.order_id = json["orderId"].get<int64_t>();
-            if (json.contains("status")) res_out.status = json["status"].get<std::string>();
-            if (json.contains("executedQty")) {
-                res_out.executed_qty = std::stod(json["executedQty"].get<std::string>());
-            }
-        } catch (const std::bad_alloc&) {
-            throw;
-        } catch (const std::exception& e) {
+        const auto payload_res = send_signed_request(
+            method, std::forward<TargetBuilder>(build_target), retry_eligible, std::move(stop_token));
+        if (!payload_res.ok()) {
+            OrderResponse res_out;
             res_out.success = false;
-            OmsError parse_err;
-            parse_err.code = OmsErrorCode::JsonParseError;
-            parse_err.message = std::string("Failed to parse OMS order response: ") + e.what();
-            parse_err.rate_limit = std::move(rate_limit);
-            parse_err.attempts = attempts;
-            res_out.error = std::move(parse_err);
-            res_out.raw_response = std::string("Exception: ") + e.what();
+            res_out.error = payload_res.error();
+            res_out.raw_response = payload_res.error().message;
+            return res_out;
+        }
+
+        OrderResponse res_out = parse_order_response_json(payload_res.value().body);
+        if (!res_out.success && res_out.error.has_value()) {
+            res_out.error->attempts = payload_res.value().attempts;
+            res_out.error->rate_limit = payload_res.value().rate_limit;
         }
         return res_out;
     }

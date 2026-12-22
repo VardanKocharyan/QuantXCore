@@ -889,7 +889,7 @@ TEST_F(BinanceOmsBalanceTlsTest, PostExitBalanceFailurePreservesRiskEngineBalanc
     ScriptedTlsOmsServer server(
         spot_testnet_leaf_,
         {
-            MockHttpReply{http::status::ok, R"({"orderId":77,"status":"FILLED","executedQty":"0.1"})"},
+            MockHttpReply{http::status::ok, R"({"orderId":77,"clientOrderId":"cid-exit-77","status":"FILLED","executedQty":"0.1","cummulativeQuoteQty":"5000.0"})"},
             MockHttpReply{http::status::bad_gateway, "<html>502 Bad Gateway</html>"},
         });
 
@@ -1038,7 +1038,7 @@ TEST_F(BinanceOmsBalanceTlsTest, PostEntryBalanceFailurePreservesRiskCapitalAndR
         spot_testnet_leaf_,
         {
             MockHttpReply{http::status::ok, R"({"balances":[{"asset":"USDT","free":"10000.00"}]})"},
-            MockHttpReply{http::status::ok, R"({"orderId":88,"status":"FILLED","executedQty":"0.05"})"},
+            MockHttpReply{http::status::ok, R"({"orderId":88,"clientOrderId":"cid-entry-88","status":"FILLED","executedQty":"0.05","cummulativeQuoteQty":"2500.0"})"},
             MockHttpReply{http::status::internal_server_error, R"({"code":-1001,"msg":"Backend failure"})"},
         });
 
@@ -1096,7 +1096,7 @@ TEST_F(BinanceOmsBalanceTlsTest, RiskEngineTrailingExitBalanceFailurePreservesCa
     ScriptedTlsOmsServer server(
         spot_testnet_leaf_,
         {
-            MockHttpReply{http::status::ok, R"({"orderId":99,"status":"FILLED","executedQty":"0.1"})"},
+            MockHttpReply{http::status::ok, R"({"orderId":99,"clientOrderId":"cid-trailing-99","status":"FILLED","executedQty":"0.1","cummulativeQuoteQty":"5100.0"})"},
             MockHttpReply{http::status::ok, "{truncated_json"},
         });
 
