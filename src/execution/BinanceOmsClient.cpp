@@ -1,4 +1,5 @@
 #include "QuantXCore/execution/BinanceOmsClient.hpp"
+#include "QuantXCore/utils/EndpointValidation.hpp"
 #include "QuantXCore/utils/HttpsTransport.hpp"
 #include "QuantXCore/utils/TlsUtils.hpp"
 
@@ -798,54 +799,23 @@ public:
          std::string port,
          QuantXCore::utils::HttpTimeoutConfig timeouts = {},
          QuantXCore::utils::HttpRetryPolicy retry_policy = {})
-        : trading_config_(std::nullopt),
-          api_key_(std::move(api_key)),
-          api_secret_(std::move(api_secret)),
-          host_(std::move(host)),
-          port_(std::move(port)),
-          connect_host_(host_),
-          connect_port_(port_),
-          tls_host_(host_),
-          timeouts_(validated_timeouts(timeouts)),
-          retry_policy_(validated_retry_policy(retry_policy)),
-          ctx_(QuantXCore::utils::make_client_tls_context()) {}
+        : Impl(std::move(api_key),
+               std::move(api_secret),
+               std::nullopt,
+               QuantXCore::utils::validate_https_endpoint(host, port),
+               timeouts,
+               retry_policy) {}
 
     Impl(std::string api_key,
          std::string api_secret,
          std::string host,
          std::string port,
          detail::OmsClientConnectionOverride override_opts)
-        : trading_config_(std::nullopt),
-          api_key_(std::move(api_key)),
-          api_secret_(std::move(api_secret)),
-          host_(std::move(host)),
-          port_(std::move(port)),
-          connect_host_(override_opts.connect_host.empty()
-                            ? host_
-                            : std::move(override_opts.connect_host)),
-          connect_port_(override_opts.connect_port.empty()
-                            ? port_
-                            : std::move(override_opts.connect_port)),
-          tls_host_(override_opts.tls_server_host.has_value()
-                        ? std::move(*override_opts.tls_server_host)
-                        : host_),
-          timeouts_(validated_timeouts(
-              override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
-          retry_policy_(validated_retry_policy(
-              override_opts.retry_policy.value_or(QuantXCore::utils::HttpRetryPolicy{}))),
-          test_hooks_{
-              override_opts.simulated_dns_delay,
-              override_opts.simulated_connect_delay,
-              std::move(override_opts.custom_dns_resolver),
-              override_opts.force_timeout_before_dns_completion,
-              override_opts.force_timeout_before_connect_completion,
-              override_opts.force_timeout_before_handshake_completion,
-          },
-          force_hmac_failure_(override_opts.force_hmac_failure),
-          ctx_(QuantXCore::utils::make_client_tls_context(QuantXCore::utils::TlsClientOptions{
-              std::move(override_opts.ca_bundle_path),
-              override_opts.use_system_ca,
-          })) {}
+        : Impl(std::move(api_key),
+               std::move(api_secret),
+               std::nullopt,
+               QuantXCore::utils::validate_https_endpoint(host, port),
+               std::move(override_opts)) {}
 
     ~Impl() {
         cancellation_registry_.cancel_all();
@@ -1105,7 +1075,7 @@ public:
     }
 
     [[nodiscard]] QuantXCore::config::Endpoint resolved_endpoint() const noexcept {
-        return QuantXCore::config::Endpoint{host_, port_};
+        return QuantXCore::config::Endpoint{endpoint_.host, endpoint_.port};
     }
 
 private:
@@ -1139,37 +1109,61 @@ private:
          const QuantXCore::config::BinanceEndpoints& endpoints,
          QuantXCore::utils::HttpTimeoutConfig timeouts,
          QuantXCore::utils::HttpRetryPolicy retry_policy)
-        : trading_config_(config),
-          api_key_(std::move(api_key)),
-          api_secret_(std::move(api_secret)),
-          host_(endpoints.rest.host),
-          port_(endpoints.rest.port),
-          connect_host_(host_),
-          connect_port_(port_),
-          tls_host_(host_),
-          timeouts_(validated_timeouts(timeouts)),
-          retry_policy_(validated_retry_policy(retry_policy)),
-          ctx_(QuantXCore::utils::make_client_tls_context()) {}
+        : Impl(std::move(api_key),
+               std::move(api_secret),
+               std::optional<QuantXCore::config::TradingConfig>(config),
+               QuantXCore::utils::validate_https_endpoint(
+                   endpoints.rest.host, endpoints.rest.port),
+               timeouts,
+               retry_policy) {}
 
     Impl(std::string api_key,
          std::string api_secret,
          QuantXCore::config::TradingConfig config,
          const QuantXCore::config::BinanceEndpoints& endpoints,
          detail::OmsClientConnectionOverride override_opts)
+        : Impl(std::move(api_key),
+               std::move(api_secret),
+               std::optional<QuantXCore::config::TradingConfig>(config),
+               QuantXCore::utils::validate_https_endpoint(
+                   endpoints.rest.host, endpoints.rest.port),
+               std::move(override_opts)) {}
+
+    Impl(std::string api_key,
+         std::string api_secret,
+         std::optional<QuantXCore::config::TradingConfig> config,
+         QuantXCore::utils::ValidatedHttpsEndpoint endpoint,
+         QuantXCore::utils::HttpTimeoutConfig timeouts,
+         QuantXCore::utils::HttpRetryPolicy retry_policy)
         : trading_config_(config),
           api_key_(std::move(api_key)),
           api_secret_(std::move(api_secret)),
-          host_(endpoints.rest.host),
-          port_(endpoints.rest.port),
+          endpoint_(std::move(endpoint)),
+          connect_host_(endpoint_.host),
+          connect_port_(endpoint_.port),
+          tls_host_(endpoint_.host),
+          timeouts_(validated_timeouts(timeouts)),
+          retry_policy_(validated_retry_policy(retry_policy)),
+          ctx_(QuantXCore::utils::make_client_tls_context()) {}
+
+    Impl(std::string api_key,
+         std::string api_secret,
+         std::optional<QuantXCore::config::TradingConfig> config,
+         QuantXCore::utils::ValidatedHttpsEndpoint endpoint,
+         detail::OmsClientConnectionOverride override_opts)
+        : trading_config_(config),
+          api_key_(std::move(api_key)),
+          api_secret_(std::move(api_secret)),
+          endpoint_(std::move(endpoint)),
           connect_host_(override_opts.connect_host.empty()
-                            ? host_
+                            ? endpoint_.host
                             : std::move(override_opts.connect_host)),
           connect_port_(override_opts.connect_port.empty()
-                            ? port_
+                            ? endpoint_.port
                             : std::move(override_opts.connect_port)),
           tls_host_(override_opts.tls_server_host.has_value()
                         ? std::move(*override_opts.tls_server_host)
-                        : host_),
+                        : endpoint_.host),
           timeouts_(validated_timeouts(
               override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
           retry_policy_(validated_retry_policy(
@@ -1253,7 +1247,7 @@ private:
                 request.connect_host = connect_host_;
                 request.connect_port = connect_port_;
                 request.tls_host = tls_host_;
-                request.host_header = host_;
+                request.host_header = endpoint_.host_header;
                 request.target = build_target();
                 request.headers = {
                     {"X-MBX-APIKEY", api_key_},
@@ -1342,8 +1336,7 @@ private:
     std::optional<QuantXCore::config::TradingConfig> trading_config_;
     std::string api_key_;
     std::string api_secret_;
-    std::string host_;
-    std::string port_;
+    QuantXCore::utils::ValidatedHttpsEndpoint endpoint_;
     std::string connect_host_;
     std::string connect_port_;
     std::string tls_host_;

@@ -565,6 +565,83 @@ TEST_F(BinanceRestClientTlsTest, IpLiteralEndpointOmitsSniAndVerifiesIpSan) {
     EXPECT_EQ(result.value().last_update_id, 123456u);
     EXPECT_TRUE(server.http_request_received());
     EXPECT_TRUE(server.observed_sni().empty());
+    const std::string expected_host_header =
+        (server.port() == 443U) ? "127.0.0.1" : ("127.0.0.1:" + std::to_string(server.port()));
+    EXPECT_EQ(server.observed_host_header(), expected_host_header);
+}
+
+TEST_F(BinanceRestClientTlsTest, CustomNonDefaultPortAndBracketedIpv6FormatWireHostHeader) {
+    // 1. Custom DNS host with non-443 port includes :port on the wire.
+    {
+        const auto leaf = make_test_leaf(
+            trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 2071);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "testnet.binance.vision", "8443", std::move(override_opts));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.ok()) << result.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
+        EXPECT_EQ(server.observed_host_header(), "testnet.binance.vision:8443");
+    }
+
+    // 2. Bracketed IPv6 on default port 443 omits :443, keeps brackets on wire, normalizes host.
+    {
+        const auto leaf = make_test_leaf(trusted_ca_, "::1", "IP:::1", 2072);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "[::1]", "443", std::move(override_opts));
+        EXPECT_EQ(client->resolved_endpoint(), (QuantXCore::config::Endpoint{"::1", "443"}));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.ok()) << result.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_TRUE(server.observed_sni().empty());
+        EXPECT_EQ(server.observed_host_header(), "[::1]");
+    }
+
+    // 3. Bracketed IPv6 on non-443 port formats as [::1]:8443 on wire.
+    {
+        const auto leaf = make_test_leaf(trusted_ca_, "::1", "IP:::1", 2073);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "[::1]", "8443", std::move(override_opts));
+        EXPECT_EQ(client->resolved_endpoint(), (QuantXCore::config::Endpoint{"::1", "8443"}));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.ok()) << result.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_TRUE(server.observed_sni().empty());
+        EXPECT_EQ(server.observed_host_header(), "[::1]:8443");
+    }
 }
 
 TEST(BinanceRestClientEndpointConfigTest, DefaultConfigResolvesToSpotTestnet) {

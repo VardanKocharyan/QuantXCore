@@ -23,6 +23,7 @@ add_executable(quantxcore_unit_tests
     binance_oms_balance_test.cpp
     binance_oms_order_parser_test.cpp
     binance_oms_tls_test.cpp
+    custom_endpoint_validation_test.cpp
     rest_oms_request_validation_test.cpp
     http_timeout_cancellation_test.cpp
     http_retry_rate_limit_test.cpp

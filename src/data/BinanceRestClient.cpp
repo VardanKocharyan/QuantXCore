@@ -1,4 +1,5 @@
 #include "QuantXCore/data/BinanceRestClient.hpp"
+#include "QuantXCore/utils/EndpointValidation.hpp"
 #include "QuantXCore/utils/HttpsTransport.hpp"
 #include "QuantXCore/utils/TlsUtils.hpp"
 
@@ -14,6 +15,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -38,6 +40,19 @@ constexpr std::size_t kMaxErrorBodySnippetBytes = 256;
 constexpr std::size_t kMaxRequestSymbolLength = 32;
 constexpr int kMinSpotDepthLimit = 1;
 constexpr int kMaxSpotDepthLimit = 5000;
+constexpr std::string_view kSpotDepthSnapshotPath = "/api/v3/depth";
+constexpr std::string_view kFuturesDepthSnapshotPath = "/fapi/v1/depth";
+
+[[nodiscard]] std::string_view validate_depth_snapshot_path(std::string_view path) {
+    if (path == kSpotDepthSnapshotPath) {
+        return kSpotDepthSnapshotPath;
+    }
+    if (path == kFuturesDepthSnapshotPath) {
+        return kFuturesDepthSnapshotPath;
+    }
+    throw std::invalid_argument(
+        "Invalid Binance depth snapshot path: must be exactly '/api/v3/depth' or '/fapi/v1/depth'.");
+}
 
 [[nodiscard]] constexpr bool is_valid_timestamp_ms(std::int64_t value) noexcept {
     return value >= kMinEpochMs && value <= kMaxEpochMs;
@@ -508,50 +523,20 @@ public:
          std::string depth_snapshot_path,
          QuantXCore::utils::HttpTimeoutConfig timeouts = {},
          QuantXCore::utils::HttpRetryPolicy retry_policy = {})
-        : trading_config_(std::nullopt),
-          host_(std::move(host)),
-          port_(std::move(port)),
-          depth_snapshot_path_(std::move(depth_snapshot_path)),
-          connect_host_(host_),
-          connect_port_(port_),
-          tls_host_(host_),
-          timeouts_(validated_timeouts(timeouts)),
-          retry_policy_(validated_retry_policy(retry_policy)),
-          ctx_(QuantXCore::utils::make_client_tls_context()) {}
+        : Impl(std::nullopt,
+               QuantXCore::utils::validate_https_endpoint(host, port),
+               validate_depth_snapshot_path(depth_snapshot_path),
+               timeouts,
+               retry_policy) {}
 
     Impl(std::string host,
          std::string port,
          std::string depth_snapshot_path,
          detail::RestClientConnectionOverride override_opts)
-        : trading_config_(std::nullopt),
-          host_(std::move(host)),
-          port_(std::move(port)),
-          depth_snapshot_path_(std::move(depth_snapshot_path)),
-          connect_host_(override_opts.connect_host.empty()
-                            ? host_
-                            : std::move(override_opts.connect_host)),
-          connect_port_(override_opts.connect_port.empty()
-                            ? port_
-                            : std::move(override_opts.connect_port)),
-          tls_host_(override_opts.tls_server_host.has_value()
-                        ? std::move(*override_opts.tls_server_host)
-                        : host_),
-          timeouts_(validated_timeouts(
-              override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
-          retry_policy_(validated_retry_policy(
-              override_opts.retry_policy.value_or(QuantXCore::utils::HttpRetryPolicy{}))),
-          test_hooks_{
-              override_opts.simulated_dns_delay,
-              override_opts.simulated_connect_delay,
-              std::move(override_opts.custom_dns_resolver),
-              override_opts.force_timeout_before_dns_completion,
-              override_opts.force_timeout_before_connect_completion,
-              override_opts.force_timeout_before_handshake_completion,
-          },
-          ctx_(QuantXCore::utils::make_client_tls_context(QuantXCore::utils::TlsClientOptions{
-              std::move(override_opts.ca_bundle_path),
-              override_opts.use_system_ca,
-          })) {}
+        : Impl(std::nullopt,
+               QuantXCore::utils::validate_https_endpoint(host, port),
+               validate_depth_snapshot_path(depth_snapshot_path),
+               std::move(override_opts)) {}
 
     ~Impl() {
         cancellation_registry_.cancel_all();
@@ -582,8 +567,13 @@ public:
         try {
             const auto current_timeouts = timeouts();
             const auto current_policy = retry_policy();
-            const std::string target =
-                depth_snapshot_path_ + "?symbol=" + symbol + "&limit=" + format_int_ascii(limit);
+            std::string target;
+            target.reserve(depth_snapshot_path_.size() + 8U + symbol.size() + 7U + 12U);
+            target.append(depth_snapshot_path_);
+            target.append("?symbol=");
+            target.append(symbol);
+            target.append("&limit=");
+            target.append(format_int_ascii(limit));
 
             auto make_request = [this, &target, current_timeouts]() {
                 QuantXCore::utils::HttpsRequest request;
@@ -591,7 +581,7 @@ public:
                 request.connect_host = connect_host_;
                 request.connect_port = connect_port_;
                 request.tls_host = tls_host_;
-                request.host_header = host_;
+                request.host_header = endpoint_.host_header;
                 request.target = target;
                 request.timeouts = current_timeouts;
                 request.test_hooks = test_hooks_;
@@ -677,7 +667,7 @@ public:
     }
 
     [[nodiscard]] QuantXCore::config::Endpoint resolved_endpoint() const noexcept {
-        return QuantXCore::config::Endpoint{host_, port_};
+        return QuantXCore::config::Endpoint{endpoint_.host, endpoint_.port};
     }
 
     [[nodiscard]] std::string_view depth_snapshot_path() const noexcept {
@@ -689,7 +679,7 @@ private:
         if (trading_config_.has_value()) {
             return trading_config_->market_type == QuantXCore::config::MarketType::UsdMFutures;
         }
-        return depth_snapshot_path_ == "/fapi/v1/depth";
+        return depth_snapshot_path_ == kFuturesDepthSnapshotPath;
     }
 
     static QuantXCore::utils::HttpTimeoutConfig validated_timeouts(
@@ -708,33 +698,53 @@ private:
          const QuantXCore::config::BinanceEndpoints& endpoints,
          QuantXCore::utils::HttpTimeoutConfig timeouts,
          QuantXCore::utils::HttpRetryPolicy retry_policy)
-        : trading_config_(config),
-          host_(endpoints.rest.host),
-          port_(endpoints.rest.port),
-          depth_snapshot_path_(endpoints.depth_snapshot_path),
-          connect_host_(host_),
-          connect_port_(port_),
-          tls_host_(host_),
-          timeouts_(validated_timeouts(timeouts)),
-          retry_policy_(validated_retry_policy(retry_policy)),
-          ctx_(QuantXCore::utils::make_client_tls_context()) {}
+        : Impl(std::optional<QuantXCore::config::TradingConfig>(config),
+               QuantXCore::utils::validate_https_endpoint(
+                   endpoints.rest.host, endpoints.rest.port),
+               validate_depth_snapshot_path(endpoints.depth_snapshot_path),
+               timeouts,
+               retry_policy) {}
 
     Impl(QuantXCore::config::TradingConfig config,
          const QuantXCore::config::BinanceEndpoints& endpoints,
          detail::RestClientConnectionOverride override_opts)
+        : Impl(std::optional<QuantXCore::config::TradingConfig>(config),
+               QuantXCore::utils::validate_https_endpoint(
+                   endpoints.rest.host, endpoints.rest.port),
+               validate_depth_snapshot_path(endpoints.depth_snapshot_path),
+               std::move(override_opts)) {}
+
+    Impl(std::optional<QuantXCore::config::TradingConfig> config,
+         QuantXCore::utils::ValidatedHttpsEndpoint endpoint,
+         std::string_view depth_snapshot_path,
+         QuantXCore::utils::HttpTimeoutConfig timeouts,
+         QuantXCore::utils::HttpRetryPolicy retry_policy)
         : trading_config_(config),
-          host_(endpoints.rest.host),
-          port_(endpoints.rest.port),
-          depth_snapshot_path_(endpoints.depth_snapshot_path),
+          endpoint_(std::move(endpoint)),
+          depth_snapshot_path_(depth_snapshot_path),
+          connect_host_(endpoint_.host),
+          connect_port_(endpoint_.port),
+          tls_host_(endpoint_.host),
+          timeouts_(validated_timeouts(timeouts)),
+          retry_policy_(validated_retry_policy(retry_policy)),
+          ctx_(QuantXCore::utils::make_client_tls_context()) {}
+
+    Impl(std::optional<QuantXCore::config::TradingConfig> config,
+         QuantXCore::utils::ValidatedHttpsEndpoint endpoint,
+         std::string_view depth_snapshot_path,
+         detail::RestClientConnectionOverride override_opts)
+        : trading_config_(config),
+          endpoint_(std::move(endpoint)),
+          depth_snapshot_path_(depth_snapshot_path),
           connect_host_(override_opts.connect_host.empty()
-                            ? host_
+                            ? endpoint_.host
                             : std::move(override_opts.connect_host)),
           connect_port_(override_opts.connect_port.empty()
-                            ? port_
+                            ? endpoint_.port
                             : std::move(override_opts.connect_port)),
           tls_host_(override_opts.tls_server_host.has_value()
                         ? std::move(*override_opts.tls_server_host)
-                        : host_),
+                        : endpoint_.host),
           timeouts_(validated_timeouts(
               override_opts.timeouts.value_or(QuantXCore::utils::HttpTimeoutConfig{}))),
           retry_policy_(validated_retry_policy(
@@ -753,9 +763,8 @@ private:
           })) {}
 
     std::optional<QuantXCore::config::TradingConfig> trading_config_;
-    std::string host_;
-    std::string port_;
-    std::string depth_snapshot_path_;
+    QuantXCore::utils::ValidatedHttpsEndpoint endpoint_;
+    std::string_view depth_snapshot_path_;
     std::string connect_host_;
     std::string connect_port_;
     std::string tls_host_;
