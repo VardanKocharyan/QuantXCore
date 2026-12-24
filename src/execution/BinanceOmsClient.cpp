@@ -4,21 +4,22 @@
 
 #include <boost/beast/http.hpp>
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
+#include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <iomanip>
-#include <iostream>
 #include <limits>
 #include <mutex>
 #include <new>
-#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -34,16 +35,85 @@ namespace ssl = net::ssl;
 
 namespace {
 constexpr std::size_t kMaxErrorBodySnippetBytes = 256;
+constexpr std::size_t kMaxRequestSymbolLength = 32;
+constexpr std::size_t kMaxClientOrderIdLength = 36;
+constexpr double kMinExactDecimalValue = 1e-8;
+constexpr std::size_t kMaxExactDecimalFractionalDigits = 8;
+constexpr std::size_t kMaxExactDecimalFormattedLength = 32;
 
-std::string format_double(double val, int precision = 8) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(precision) << val;
-    std::string str = oss.str();
-    str.erase(str.find_last_not_of('0') + 1, std::string::npos);
-    if (str.back() == '.') {
-        str.pop_back();
+[[nodiscard]] std::string format_int64_ascii(std::int64_t value) {
+    std::array<char, 24> buffer{};
+    const auto [ptr, ec] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+    if (ec != std::errc{}) {
+        return std::to_string(value);
     }
-    return str;
+    return std::string(buffer.data(), static_cast<std::size_t>(ptr - buffer.data()));
+}
+
+[[nodiscard]] bool is_valid_request_symbol(std::string_view symbol) noexcept {
+    if (symbol.empty() || symbol.size() > kMaxRequestSymbolLength) {
+        return false;
+    }
+    for (const char c : symbol) {
+        const bool is_upper = (c >= 'A' && c <= 'Z');
+        const bool is_digit = (c >= '0' && c <= '9');
+        const bool is_sep = (c == '_' || c == '-');
+        if (!is_upper && !is_digit && !is_sep) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool is_valid_client_order_id(std::string_view client_order_id) noexcept {
+    if (client_order_id.empty() || client_order_id.size() > kMaxClientOrderIdLength) {
+        return false;
+    }
+    for (const char c : client_order_id) {
+        const bool is_upper = (c >= 'A' && c <= 'Z');
+        const bool is_lower = (c >= 'a' && c <= 'z');
+        const bool is_digit = (c >= '0' && c <= '9');
+        const bool is_allowed_punct = (c == '_' || c == '-' || c == '.');
+        if (!is_upper && !is_lower && !is_digit && !is_allowed_punct) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr std::optional<std::string_view> order_side_to_wire(
+    OrderSide side) noexcept {
+    switch (side) {
+        case OrderSide::BUY:
+            return "BUY";
+        case OrderSide::SELL:
+            return "SELL";
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] constexpr std::optional<std::string_view> order_type_to_wire(
+    OrderType type) noexcept {
+    switch (type) {
+        case OrderType::LIMIT:
+            return "LIMIT";
+        case OrderType::MARKET:
+            return "MARKET";
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] constexpr std::optional<std::string_view> time_in_force_to_wire(
+    TimeInForce tif) noexcept {
+    switch (tif) {
+        case TimeInForce::GTC:
+            return "GTC";
+        case TimeInForce::IOC:
+            return "IOC";
+        case TimeInForce::FOK:
+            return "FOK";
+    }
+    return std::nullopt;
 }
 
 [[nodiscard]] bool is_printable_non_whitespace_ascii(std::string_view text) noexcept {
@@ -76,6 +146,67 @@ std::string format_double(double val, int precision = 8) {
 
 [[nodiscard]] bool is_valid_asset_symbol(std::string_view asset) noexcept {
     return is_printable_non_whitespace_ascii(asset);
+}
+
+[[nodiscard]] bool is_valid_api_key(std::string_view api_key) noexcept {
+    // Reject empty, whitespace-only, embedded whitespace, CR/LF, NUL, and all control/non-ASCII chars.
+    return is_printable_non_whitespace_ascii(api_key);
+}
+
+struct SigningFailure final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+[[nodiscard]] std::optional<std::string> try_hmac_sha256_impl(
+    std::string_view secret,
+    std::string_view payload,
+    bool force_failure = false) {
+    if (force_failure) {
+        return std::nullopt;
+    }
+    if (secret.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return std::nullopt;
+    }
+
+    const EVP_MD* const md = EVP_sha256();
+    if (md == nullptr) {
+        return std::nullopt;
+    }
+    const int expected_len = EVP_MD_size(md);
+    if (expected_len <= 0 || static_cast<unsigned int>(expected_len) > EVP_MAX_MD_SIZE) {
+        return std::nullopt;
+    }
+
+    unsigned char digest[EVP_MAX_MD_SIZE]{};
+    unsigned int len = 0;
+
+    unsigned char* const result = HMAC(
+        md,
+        secret.data(),
+        static_cast<int>(secret.size()),
+        reinterpret_cast<const unsigned char*>(payload.data()),
+        payload.size(),
+        digest,
+        &len);
+
+    if (result == nullptr || len != static_cast<unsigned int>(expected_len)) {
+        OPENSSL_cleanse(digest, sizeof(digest));
+        return std::nullopt;
+    }
+
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string hex;
+    hex.resize(static_cast<std::size_t>(len) * 2U);
+    for (unsigned int i = 0; i < len; ++i) {
+        hex[static_cast<std::size_t>(i) * 2U] = kHexDigits[(digest[i] >> 4U) & 0x0FU];
+        hex[static_cast<std::size_t>(i) * 2U + 1U] = kHexDigits[digest[i] & 0x0FU];
+    }
+
+    OPENSSL_cleanse(digest, sizeof(digest));
+    if (hex.size() != static_cast<std::size_t>(expected_len) * 2U) {
+        return std::nullopt;
+    }
+    return hex;
 }
 
 [[nodiscard]] std::string bound_error_snippet(std::string_view text) {
@@ -201,6 +332,11 @@ std::string format_double(double val, int precision = 8) {
     res.raw_response = std::move(raw_response);
     res.error = std::move(error);
     return res;
+}
+
+[[nodiscard]] OrderResponse make_failed_pre_network_order_response(OmsError error) {
+    std::string message = error.message;
+    return make_failed_order_response(std::move(error), std::move(message));
 }
 
 [[nodiscard]] constexpr OmsErrorCode map_transport_error_code(
@@ -411,6 +547,69 @@ BalanceResult parse_account_balance_json(std::string_view payload, std::string_v
     }
 }
 
+std::optional<std::string> format_exact_decimal_ascii(double value) {
+    if (!std::isfinite(value) || value <= 0.0 || std::signbit(value) ||
+        value < kMinExactDecimalValue) {
+        return std::nullopt;
+    }
+
+    std::array<char, kMaxExactDecimalFormattedLength> buffer{};
+    const auto [ptr, ec] = std::to_chars(
+        buffer.data(), buffer.data() + buffer.size(), value, std::chars_format::fixed);
+    if (ec != std::errc{}) {
+        return std::nullopt;
+    }
+
+    const std::string_view formatted(
+        buffer.data(), static_cast<std::size_t>(ptr - buffer.data()));
+    if (formatted.empty() || formatted.size() > kMaxExactDecimalFormattedLength) {
+        return std::nullopt;
+    }
+
+    std::size_t dot_pos = std::string_view::npos;
+    for (std::size_t i = 0; i < formatted.size(); ++i) {
+        const char c = formatted[i];
+        if (c >= '0' && c <= '9') {
+            continue;
+        }
+        if (c == '.') {
+            if (dot_pos != std::string_view::npos) {
+                return std::nullopt;
+            }
+            dot_pos = i;
+            continue;
+        }
+        return std::nullopt;
+    }
+
+    if (dot_pos != std::string_view::npos) {
+        if (dot_pos == 0 || dot_pos + 1 >= formatted.size()) {
+            return std::nullopt;
+        }
+        const std::size_t fractional_digits = formatted.size() - dot_pos - 1;
+        if (fractional_digits > kMaxExactDecimalFractionalDigits) {
+            return std::nullopt;
+        }
+    }
+
+    double roundtrip = 0.0;
+    const auto [rt_ptr, rt_ec] = std::from_chars(
+        formatted.data(),
+        formatted.data() + formatted.size(),
+        roundtrip,
+        std::chars_format::fixed);
+    if (rt_ec != std::errc{} || rt_ptr != formatted.data() + formatted.size()) {
+        return std::nullopt;
+    }
+
+    static_assert(sizeof(double) == sizeof(std::uint64_t));
+    if (std::bit_cast<std::uint64_t>(roundtrip) != std::bit_cast<std::uint64_t>(value)) {
+        return std::nullopt;
+    }
+
+    return std::string(formatted);
+}
+
 OrderResponse parse_order_response(const nlohmann::json& data) {
     if (!data.is_object()) {
         return make_failed_order_response(OmsError{
@@ -562,20 +761,11 @@ OrderResponse parse_order_response_json(std::string_view payload) {
 }
 
 std::string BinanceOmsClient::hmac_sha256(const std::string& secret, const std::string& payload) {
-    unsigned char digest[EVP_MAX_MD_SIZE];
-    unsigned int len = 0;
-
-    HMAC(EVP_sha256(),
-         secret.data(), static_cast<int>(secret.length()),
-         reinterpret_cast<const unsigned char*>(payload.data()), payload.length(),
-         digest, &len);
-
-    std::ostringstream oss;
-    for (unsigned int i = 0; i < len; ++i) {
-        oss << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(digest[i]);
+    const auto signature = try_hmac_sha256_impl(secret, payload);
+    if (!signature.has_value()) {
+        throw std::runtime_error("OpenSSL HMAC-SHA256 signing failed");
     }
-
-    return oss.str();
+    return *signature;
 }
 
 class BinanceOmsClient::Impl {
@@ -651,6 +841,7 @@ public:
               override_opts.force_timeout_before_connect_completion,
               override_opts.force_timeout_before_handshake_completion,
           },
+          force_hmac_failure_(override_opts.force_hmac_failure),
           ctx_(QuantXCore::utils::make_client_tls_context(QuantXCore::utils::TlsClientOptions{
               std::move(override_opts.ca_bundle_path),
               override_opts.use_system_ca,
@@ -661,33 +852,105 @@ public:
     }
 
     OrderResponse place_order(const OrderRequest& req, std::stop_token stop_token) {
-        auto build_target = [this, &req]() {
-            std::stringstream query;
+        if (auto market_err = validate_supported_oms_market(); market_err.has_value()) {
+            return make_failed_pre_network_order_response(std::move(*market_err));
+        }
+        if (auto cred_err = validate_credentials(); cred_err.has_value()) {
+            return make_failed_pre_network_order_response(std::move(*cred_err));
+        }
+
+        if (!is_valid_request_symbol(req.symbol)) {
+            return make_failed_pre_network_order_response(make_field_error(
+                OmsErrorCode::ValidationError,
+                "symbol must be 1-32 uppercase ASCII characters from [A-Z0-9_-]",
+                "symbol"));
+        }
+
+        const auto side_wire = order_side_to_wire(req.side);
+        if (!side_wire.has_value()) {
+            return make_failed_pre_network_order_response(make_field_error(
+                OmsErrorCode::ValidationError,
+                "side must be a valid OrderSide enum value",
+                "side"));
+        }
+
+        const auto type_wire = order_type_to_wire(req.type);
+        if (!type_wire.has_value()) {
+            return make_failed_pre_network_order_response(make_field_error(
+                OmsErrorCode::ValidationError,
+                "type must be a valid OrderType enum value",
+                "type"));
+        }
+
+        const auto quantity_wire = format_exact_decimal_ascii(req.quantity);
+        if (!quantity_wire.has_value()) {
+            return make_failed_pre_network_order_response(make_field_error(
+                OmsErrorCode::ValidationError,
+                "quantity must be a finite positive decimal >= 1e-8 with at most 8 fractional digits and at most 32 ASCII characters",
+                "quantity"));
+        }
+
+        std::optional<std::string> price_wire;
+        std::optional<std::string_view> tif_wire;
+        if (req.type == OrderType::LIMIT) {
+            price_wire = format_exact_decimal_ascii(req.price);
+            if (!price_wire.has_value()) {
+                return make_failed_pre_network_order_response(make_field_error(
+                    OmsErrorCode::ValidationError,
+                    "price for LIMIT order must be a finite positive decimal >= 1e-8 with at most 8 fractional digits and at most 32 ASCII characters",
+                    "price"));
+            }
+
+            tif_wire = time_in_force_to_wire(req.time_in_force);
+            if (!tif_wire.has_value()) {
+                return make_failed_pre_network_order_response(make_field_error(
+                    OmsErrorCode::ValidationError,
+                    "time_in_force must be a valid TimeInForce enum value",
+                    "time_in_force"));
+            }
+        } else {
+            if (!std::isfinite(req.price) || req.price != 0.0 || std::signbit(req.price)) {
+                return make_failed_pre_network_order_response(make_field_error(
+                    OmsErrorCode::ValidationError,
+                    "price must be 0.0 for MARKET orders",
+                    "price"));
+            }
+        }
+
+        if (!req.client_order_id.empty() && !is_valid_client_order_id(req.client_order_id)) {
+            return make_failed_pre_network_order_response(make_field_error(
+                OmsErrorCode::ValidationError,
+                "client_order_id must be 1-36 ASCII characters from [A-Za-z0-9_.-]",
+                "client_order_id"));
+        }
+
+        std::string base_query;
+        base_query.reserve(128);
+        base_query += "symbol=";
+        base_query += req.symbol;
+        base_query += "&side=";
+        base_query += *side_wire;
+        base_query += "&type=";
+        base_query += *type_wire;
+        base_query += "&quantity=";
+        base_query += *quantity_wire;
+
+        if (req.type == OrderType::LIMIT) {
+            base_query += "&price=";
+            base_query += *price_wire;
+            base_query += "&timeInForce=";
+            base_query += *tif_wire;
+        }
+
+        if (!req.client_order_id.empty()) {
+            base_query += "&newClientOrderId=";
+            base_query += req.client_order_id;
+        }
+
+        auto build_target = [this, base_query = std::move(base_query)]() {
             const std::int64_t timestamp = current_timestamp_ms();
-
-            query << "symbol=" << req.symbol
-                  << "&side=" << (req.side == OrderSide::BUY ? "BUY" : "SELL")
-                  << "&type=" << (req.type == OrderType::LIMIT ? "LIMIT" : "MARKET")
-                  << "&quantity=" << format_double(req.quantity, 6);
-
-            if (req.type == OrderType::LIMIT) {
-                query << "&price=" << format_double(req.price, 2);
-                query << "&timeInForce=";
-                switch (req.time_in_force) {
-                    case TimeInForce::GTC: query << "GTC"; break;
-                    case TimeInForce::IOC: query << "IOC"; break;
-                    case TimeInForce::FOK: query << "FOK"; break;
-                }
-            }
-
-            if (!req.client_order_id.empty()) {
-                query << "&newClientOrderId=" << req.client_order_id;
-            }
-
-            query << "&timestamp=" << timestamp;
-
-            const std::string query_str = query.str();
-            const std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
+            const std::string query_str = base_query + "&timestamp=" + format_int64_ascii(timestamp);
+            const std::string signature = sign_query_or_throw(query_str);
             return "/api/v3/order?" + query_str + "&signature=" + signature;
         };
 
@@ -699,12 +962,34 @@ public:
     OrderResponse cancel_order(const std::string& symbol,
                                int64_t order_id,
                                std::stop_token stop_token) {
-        auto build_target = [this, &symbol, order_id]() {
+        if (auto market_err = validate_supported_oms_market(); market_err.has_value()) {
+            return make_failed_pre_network_order_response(std::move(*market_err));
+        }
+        if (auto cred_err = validate_credentials(); cred_err.has_value()) {
+            return make_failed_pre_network_order_response(std::move(*cred_err));
+        }
+
+        if (!is_valid_request_symbol(symbol)) {
+            return make_failed_pre_network_order_response(make_field_error(
+                OmsErrorCode::ValidationError,
+                "symbol must be 1-32 uppercase ASCII characters from [A-Z0-9_-]",
+                "symbol"));
+        }
+
+        if (order_id <= 0) {
+            return make_failed_pre_network_order_response(make_field_error(
+                OmsErrorCode::ValidationError,
+                "order_id must be strictly positive",
+                "order_id"));
+        }
+
+        const std::string order_id_wire = format_int64_ascii(order_id);
+        auto build_target = [this, &symbol, &order_id_wire]() {
             const std::int64_t timestamp = current_timestamp_ms();
             const std::string query_str = "symbol=" + symbol +
-                                          "&orderId=" + std::to_string(order_id) +
-                                          "&timestamp=" + std::to_string(timestamp);
-            const std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
+                                          "&orderId=" + order_id_wire +
+                                          "&timestamp=" + format_int64_ascii(timestamp);
+            const std::string signature = sign_query_or_throw(query_str);
             return "/api/v3/order?" + query_str + "&signature=" + signature;
         };
 
@@ -716,12 +1001,34 @@ public:
     OrderResponse query_order(const std::string& symbol,
                               int64_t order_id,
                               std::stop_token stop_token) {
-        auto build_target = [this, &symbol, order_id]() {
+        if (auto market_err = validate_supported_oms_market(); market_err.has_value()) {
+            return make_failed_pre_network_order_response(std::move(*market_err));
+        }
+        if (auto cred_err = validate_credentials(); cred_err.has_value()) {
+            return make_failed_pre_network_order_response(std::move(*cred_err));
+        }
+
+        if (!is_valid_request_symbol(symbol)) {
+            return make_failed_pre_network_order_response(make_field_error(
+                OmsErrorCode::ValidationError,
+                "symbol must be 1-32 uppercase ASCII characters from [A-Z0-9_-]",
+                "symbol"));
+        }
+
+        if (order_id <= 0) {
+            return make_failed_pre_network_order_response(make_field_error(
+                OmsErrorCode::ValidationError,
+                "order_id must be strictly positive",
+                "order_id"));
+        }
+
+        const std::string order_id_wire = format_int64_ascii(order_id);
+        auto build_target = [this, &symbol, &order_id_wire]() {
             const std::int64_t timestamp = current_timestamp_ms();
             const std::string query_str = "symbol=" + symbol +
-                                          "&orderId=" + std::to_string(order_id) +
-                                          "&timestamp=" + std::to_string(timestamp);
-            const std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
+                                          "&orderId=" + order_id_wire +
+                                          "&timestamp=" + format_int64_ascii(timestamp);
+            const std::string signature = sign_query_or_throw(query_str);
             return "/api/v3/order?" + query_str + "&signature=" + signature;
         };
 
@@ -734,6 +1041,9 @@ public:
         if (auto market_err = validate_supported_oms_market(); market_err.has_value()) {
             return BalanceResult::failure(std::move(*market_err));
         }
+        if (auto cred_err = validate_credentials(); cred_err.has_value()) {
+            return BalanceResult::failure(std::move(*cred_err));
+        }
 
         if (!is_valid_asset_symbol(asset)) {
             return BalanceResult::failure(make_field_error(
@@ -744,8 +1054,8 @@ public:
 
         auto build_target = [this]() {
             const std::int64_t timestamp = current_timestamp_ms();
-            const std::string query_str = "timestamp=" + std::to_string(timestamp);
-            const std::string signature = BinanceOmsClient::hmac_sha256(api_secret_, query_str);
+            const std::string query_str = "timestamp=" + format_int64_ascii(timestamp);
+            const std::string signature = sign_query_or_throw(query_str);
             return "/api/v3/account?" + query_str + "&signature=" + signature;
         };
 
@@ -872,6 +1182,7 @@ private:
               override_opts.force_timeout_before_connect_completion,
               override_opts.force_timeout_before_handshake_completion,
           },
+          force_hmac_failure_(override_opts.force_hmac_failure),
           ctx_(QuantXCore::utils::make_client_tls_context(QuantXCore::utils::TlsClientOptions{
               std::move(override_opts.ca_bundle_path),
               override_opts.use_system_ca,
@@ -895,6 +1206,31 @@ private:
             "market_type");
     }
 
+    [[nodiscard]] std::optional<OmsError> validate_credentials() const {
+        if (!is_valid_api_key(api_key_)) {
+            return make_field_error(
+                OmsErrorCode::ValidationError,
+                "API key must be non-empty printable non-whitespace ASCII without CR/LF, NUL, or control characters",
+                "api_key");
+        }
+        if (api_secret_.empty() ||
+            api_secret_.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            return make_field_error(
+                OmsErrorCode::ValidationError,
+                "API secret must be non-empty and within OpenSSL HMAC key length limits",
+                "api_secret");
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::string sign_query_or_throw(std::string_view query_str) const {
+        const auto signature = try_hmac_sha256_impl(api_secret_, query_str, force_hmac_failure_);
+        if (!signature.has_value() || signature->size() != 64U) {
+            throw SigningFailure("Failed to compute HMAC-SHA256 request signature");
+        }
+        return *signature;
+    }
+
     template <typename TargetBuilder>
     OmsResult<SignedResponsePayload> send_signed_request(http::verb method,
                                                          TargetBuilder&& build_target,
@@ -902,6 +1238,9 @@ private:
                                                          std::stop_token stop_token) {
         if (auto market_err = validate_supported_oms_market(); market_err.has_value()) {
             return OmsResult<SignedResponsePayload>::failure(std::move(*market_err));
+        }
+        if (auto cred_err = validate_credentials(); cred_err.has_value()) {
+            return OmsResult<SignedResponsePayload>::failure(std::move(*cred_err));
         }
 
         try {
@@ -961,6 +1300,11 @@ private:
             });
         } catch (const std::bad_alloc&) {
             throw;
+        } catch (const SigningFailure& e) {
+            return OmsResult<SignedResponsePayload>::failure(make_field_error(
+                OmsErrorCode::ValidationError,
+                e.what(),
+                "signature"));
         } catch (const std::exception& e) {
             return OmsResult<SignedResponsePayload>::failure(OmsError{
                 OmsErrorCode::NetworkError,
@@ -1007,6 +1351,7 @@ private:
     QuantXCore::utils::HttpTimeoutConfig timeouts_;
     QuantXCore::utils::HttpRetryPolicy retry_policy_;
     QuantXCore::utils::HttpsTransportTestHooks test_hooks_;
+    bool force_hmac_failure_{false};
     QuantXCore::utils::HttpCancellationRegistry cancellation_registry_;
     QuantXCore::utils::DnsResolverService dns_resolver_;
     ssl::context ctx_;

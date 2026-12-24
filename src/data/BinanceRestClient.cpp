@@ -4,6 +4,7 @@
 
 #include <boost/beast/http.hpp>
 
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -34,9 +35,55 @@ namespace {
 constexpr std::int64_t kMinEpochMs = 1'000'000'000'000LL;
 constexpr std::int64_t kMaxEpochMs = 4'102'444'800'000LL;
 constexpr std::size_t kMaxErrorBodySnippetBytes = 256;
+constexpr std::size_t kMaxRequestSymbolLength = 32;
+constexpr int kMinSpotDepthLimit = 1;
+constexpr int kMaxSpotDepthLimit = 5000;
 
 [[nodiscard]] constexpr bool is_valid_timestamp_ms(std::int64_t value) noexcept {
     return value >= kMinEpochMs && value <= kMaxEpochMs;
+}
+
+[[nodiscard]] bool is_valid_request_symbol(std::string_view symbol) noexcept {
+    if (symbol.empty() || symbol.size() > kMaxRequestSymbolLength) {
+        return false;
+    }
+    for (const char c : symbol) {
+        const bool is_upper = (c >= 'A' && c <= 'Z');
+        const bool is_digit = (c >= '0' && c <= '9');
+        const bool is_sep = (c == '_' || c == '-');
+        if (!is_upper && !is_digit && !is_sep) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool is_valid_spot_depth_limit(int limit) noexcept {
+    return limit >= kMinSpotDepthLimit && limit <= kMaxSpotDepthLimit;
+}
+
+[[nodiscard]] constexpr bool is_valid_futures_depth_limit(int limit) noexcept {
+    switch (limit) {
+        case 5:
+        case 10:
+        case 20:
+        case 50:
+        case 100:
+        case 500:
+        case 1000:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] std::string format_int_ascii(int value) {
+    std::array<char, 16> buffer{};
+    const auto [ptr, ec] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+    if (ec != std::errc{}) {
+        return std::to_string(value);
+    }
+    return std::string(buffer.data(), static_cast<std::size_t>(ptr - buffer.data()));
 }
 
 [[nodiscard]] bool is_valid_symbol_metadata(std::string_view symbol) noexcept {
@@ -513,11 +560,30 @@ public:
     DepthSnapshotResult fetch_order_book_snapshot(const std::string& symbol,
                                                   int limit,
                                                   std::stop_token stop_token) {
+        if (!is_valid_request_symbol(symbol)) {
+            return DepthSnapshotResult::failure(make_field_error(
+                RestErrorCode::ValidationError,
+                "symbol must be 1-32 uppercase ASCII characters from [A-Z0-9_-]",
+                "symbol"));
+        }
+
+        const bool futures_depth = is_futures_depth_endpoint();
+        const bool valid_limit =
+            futures_depth ? is_valid_futures_depth_limit(limit) : is_valid_spot_depth_limit(limit);
+        if (!valid_limit) {
+            return DepthSnapshotResult::failure(make_field_error(
+                RestErrorCode::ValidationError,
+                futures_depth
+                    ? "limit for USD-M Futures depth snapshot must be one of {5, 10, 20, 50, 100, 500, 1000}"
+                    : "limit for Spot depth snapshot must be in range [1, 5000]",
+                "limit"));
+        }
+
         try {
             const auto current_timeouts = timeouts();
             const auto current_policy = retry_policy();
             const std::string target =
-                depth_snapshot_path_ + "?symbol=" + symbol + "&limit=" + std::to_string(limit);
+                depth_snapshot_path_ + "?symbol=" + symbol + "&limit=" + format_int_ascii(limit);
 
             auto make_request = [this, &target, current_timeouts]() {
                 QuantXCore::utils::HttpsRequest request;
@@ -619,6 +685,13 @@ public:
     }
 
 private:
+    [[nodiscard]] bool is_futures_depth_endpoint() const noexcept {
+        if (trading_config_.has_value()) {
+            return trading_config_->market_type == QuantXCore::config::MarketType::UsdMFutures;
+        }
+        return depth_snapshot_path_ == "/fapi/v1/depth";
+    }
+
     static QuantXCore::utils::HttpTimeoutConfig validated_timeouts(
         QuantXCore::utils::HttpTimeoutConfig cfg) {
         QuantXCore::utils::validate_http_timeout_config(cfg);

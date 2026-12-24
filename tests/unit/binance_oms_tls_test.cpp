@@ -1390,3 +1390,268 @@ TEST_F(BinanceOmsClientTlsTest, QueryOrderRetrySucceedsWithFullParsedFieldsAndVe
     EXPECT_EQ(res.raw_response, good_body);
     EXPECT_EQ(server.request_count(), 2u);
 }
+
+TEST_F(BinanceOmsClientTlsTest, InvalidOmsRequestsFailClosedBeforeNetworkAccess) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 322);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-testnet-key", "spot-testnet-secret", config, std::move(override_opts));
+
+    quantxcore::execution::OrderRequest bad_req;
+    bad_req.symbol = "BTCUSDT";
+    bad_req.side = quantxcore::execution::OrderSide::BUY;
+    bad_req.type = quantxcore::execution::OrderType::LIMIT;
+    bad_req.quantity = 0.1 + 0.2;  // 17 fractional digits -> must fail closed, no rounding
+    bad_req.price = 43000.0;
+    bad_req.time_in_force = quantxcore::execution::TimeInForce::GTC;
+
+    const auto place_res = client->place_order(bad_req);
+    const auto cancel_res = client->cancel_order("BTCUSDT", 0);
+    const auto query_res = client->query_order("BTCUSDT&orderId=99", 42);
+    server.stop();
+
+    ASSERT_TRUE(place_res.error.has_value());
+    EXPECT_EQ(place_res.error->code, quantxcore::execution::OmsErrorCode::ValidationError);
+    EXPECT_EQ(place_res.error->field, "quantity");
+    EXPECT_EQ(place_res.error->attempts, 0u);
+
+    ASSERT_TRUE(cancel_res.error.has_value());
+    EXPECT_EQ(cancel_res.error->code, quantxcore::execution::OmsErrorCode::ValidationError);
+    EXPECT_EQ(cancel_res.error->field, "order_id");
+    EXPECT_EQ(cancel_res.error->attempts, 0u);
+
+    ASSERT_TRUE(query_res.error.has_value());
+    EXPECT_EQ(query_res.error->code, quantxcore::execution::OmsErrorCode::ValidationError);
+    EXPECT_EQ(query_res.error->field, "symbol");
+    EXPECT_EQ(query_res.error->attempts, 0u);
+
+    EXPECT_FALSE(server.http_request_received());
+}
+
+TEST_F(BinanceOmsClientTlsTest, PlaceOrderSerializesExactDecimalsAndValidHmacSignature) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 323);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const std::string api_secret = "spot-testnet-secret-verify";
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-testnet-key", api_secret, config, std::move(override_opts));
+
+    quantxcore::execution::OrderRequest req;
+    req.symbol = "BTCUSDT";
+    req.side = quantxcore::execution::OrderSide::SELL;
+    req.type = quantxcore::execution::OrderType::LIMIT;
+    req.quantity = 0.00000001;        // 1e-8 minimum boundary (previously truncated to 0!)
+    req.price = 43000.12345678;       // 8 fractional digits (previously rounded to 2!)
+    req.time_in_force = quantxcore::execution::TimeInForce::IOC;
+    req.client_order_id = "qxc-exact_01.a";
+
+    const auto res = client->place_order(req);
+    server.stop();
+
+    ASSERT_TRUE(res.success);
+    ASSERT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_method(), http::verb::post);
+
+    const std::string target = server.observed_target();
+    const std::string expected_prefix =
+        "/api/v3/order?symbol=BTCUSDT&side=SELL&type=LIMIT&quantity=0.00000001"
+        "&price=43000.12345678&timeInForce=IOC&newClientOrderId=qxc-exact_01.a&timestamp=";
+    ASSERT_EQ(target.rfind(expected_prefix, 0), 0u) << "Actual target: " << target;
+
+    const std::size_t q_pos = target.find('?');
+    const std::size_t sig_pos = target.find("&signature=");
+    ASSERT_NE(q_pos, std::string::npos);
+    ASSERT_NE(sig_pos, std::string::npos);
+
+    const std::string signed_query = target.substr(q_pos + 1, sig_pos - (q_pos + 1));
+    const std::string wire_signature = target.substr(sig_pos + std::string_view("&signature=").size());
+    EXPECT_EQ(wire_signature,
+              quantxcore::execution::BinanceOmsClient::hmac_sha256(api_secret, signed_query));
+}
+
+TEST_F(BinanceOmsClientTlsTest, PlaceMarketOrderSupports1e31QuantityAndOmitsPriceAndTimeInForce) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 324);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const std::string api_secret = "spot-testnet-market-secret";
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "spot-testnet-key", api_secret, config, std::move(override_opts));
+
+    quantxcore::execution::OrderRequest req;
+    req.symbol = "BTCUSDT";
+    req.side = quantxcore::execution::OrderSide::BUY;
+    req.type = quantxcore::execution::OrderType::MARKET;
+    req.quantity = 1e31;  // 32-char upper boundary (above 2^53)
+    req.price = 0.0;
+
+    const auto res = client->place_order(req);
+    server.stop();
+
+    ASSERT_TRUE(res.success);
+    ASSERT_TRUE(server.http_request_received());
+    EXPECT_EQ(server.observed_method(), http::verb::post);
+
+    const auto expected_qty = quantxcore::execution::format_exact_decimal_ascii(1e31);
+    ASSERT_TRUE(expected_qty.has_value());
+    EXPECT_LE(expected_qty->size(), 32u);
+
+    const std::string target = server.observed_target();
+    const std::string expected_prefix =
+        "/api/v3/order?symbol=BTCUSDT&side=BUY&type=MARKET&quantity=" + *expected_qty + "&timestamp=";
+    ASSERT_EQ(target.rfind(expected_prefix, 0), 0u) << "Actual target: " << target;
+    EXPECT_EQ(target.find("&price="), std::string::npos);
+    EXPECT_EQ(target.find("&timeInForce="), std::string::npos);
+
+    const std::size_t q_pos = target.find('?');
+    const std::size_t sig_pos = target.find("&signature=");
+    ASSERT_NE(q_pos, std::string::npos);
+    ASSERT_NE(sig_pos, std::string::npos);
+
+    const std::string signed_query = target.substr(q_pos + 1, sig_pos - (q_pos + 1));
+    const std::string wire_signature = target.substr(sig_pos + std::string_view("&signature=").size());
+    EXPECT_EQ(wire_signature,
+              quantxcore::execution::BinanceOmsClient::hmac_sha256(api_secret, signed_query));
+}
+
+TEST_F(BinanceOmsClientTlsTest, InvalidApiKeyHeaderInjectionFailsClosedBeforeNetworkAccess) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 325);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const std::string injected_key = "canary-key\r\nX-Injected: evil";
+    const std::string secret_canary = "canary-secret-no-leak";
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        injected_key, secret_canary, config, std::move(override_opts));
+
+    quantxcore::execution::OrderRequest req;
+    req.symbol = "BTCUSDT";
+    req.side = quantxcore::execution::OrderSide::BUY;
+    req.type = quantxcore::execution::OrderType::LIMIT;
+    req.quantity = 0.25;
+    req.price = 43000.0;
+    req.time_in_force = quantxcore::execution::TimeInForce::GTC;
+
+    const auto place_res = client->place_order(req);
+    const auto cancel_res = client->cancel_order("BTCUSDT", 42);
+    const auto query_res = client->query_order("BTCUSDT", 42);
+    const auto balance_res = client->get_account_balance("USDT");
+    server.stop();
+
+    for (const auto& res : {place_res, cancel_res, query_res}) {
+        EXPECT_FALSE(res.success);
+        ASSERT_TRUE(res.error.has_value());
+        EXPECT_EQ(res.error->code, quantxcore::execution::OmsErrorCode::ValidationError);
+        EXPECT_EQ(res.error->field, "api_key");
+        EXPECT_EQ(res.error->attempts, 0u);
+        EXPECT_EQ(res.error->message.find("canary-key"), std::string::npos);
+        EXPECT_EQ(res.error->message.find(secret_canary), std::string::npos);
+    }
+
+    ASSERT_TRUE(balance_res.has_error());
+    EXPECT_EQ(balance_res.error().code, quantxcore::execution::OmsErrorCode::ValidationError);
+    EXPECT_EQ(balance_res.error().field, "api_key");
+    EXPECT_EQ(balance_res.error().attempts, 0u);
+    EXPECT_EQ(balance_res.error().message.find("canary-key"), std::string::npos);
+    EXPECT_EQ(balance_res.error().message.find(secret_canary), std::string::npos);
+
+    EXPECT_FALSE(server.http_request_received());
+}
+
+TEST_F(BinanceOmsClientTlsTest, HmacFailureFailsClosedAndNeverSendsEmptySignature) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 326);
+    LocalTlsOmsServer server(leaf, sample_order_response());
+
+    quantxcore::execution::detail::OmsClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+    override_opts.force_hmac_failure = true;
+
+    const std::string key_canary = "hmac-fail-key-canary";
+    const std::string secret_canary = "hmac-fail-secret-canary";
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        key_canary, secret_canary, config, std::move(override_opts));
+
+    quantxcore::execution::OrderRequest req;
+    req.symbol = "BTCUSDT";
+    req.side = quantxcore::execution::OrderSide::BUY;
+    req.type = quantxcore::execution::OrderType::LIMIT;
+    req.quantity = 0.25;
+    req.price = 43000.0;
+    req.time_in_force = quantxcore::execution::TimeInForce::GTC;
+
+    const auto place_res = client->place_order(req);
+    const auto cancel_res = client->cancel_order("BTCUSDT", 42);
+    const auto query_res = client->query_order("BTCUSDT", 42);
+    const auto balance_res = client->get_account_balance("USDT");
+    server.stop();
+
+    for (const auto& res : {place_res, cancel_res, query_res}) {
+        EXPECT_FALSE(res.success);
+        ASSERT_TRUE(res.error.has_value());
+        EXPECT_EQ(res.error->code, quantxcore::execution::OmsErrorCode::ValidationError);
+        EXPECT_EQ(res.error->field, "signature");
+        EXPECT_EQ(res.error->attempts, 0u);
+        EXPECT_EQ(res.error->message.find(key_canary), std::string::npos);
+        EXPECT_EQ(res.error->message.find(secret_canary), std::string::npos);
+    }
+
+    ASSERT_TRUE(balance_res.has_error());
+    EXPECT_EQ(balance_res.error().code, quantxcore::execution::OmsErrorCode::ValidationError);
+    EXPECT_EQ(balance_res.error().field, "signature");
+    EXPECT_EQ(balance_res.error().attempts, 0u);
+    EXPECT_EQ(balance_res.error().message.find(key_canary), std::string::npos);
+    EXPECT_EQ(balance_res.error().message.find(secret_canary), std::string::npos);
+
+    EXPECT_FALSE(server.http_request_received());
+}

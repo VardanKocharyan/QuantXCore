@@ -181,6 +181,18 @@ struct OrderResponse {
     std::optional<OmsError> error{std::nullopt};
 };
 
+/// Formats a strictly positive finite `double` as an exact, locale-independent
+/// fixed-point ASCII decimal string without rounding, truncation, or exchange
+/// quantization.
+///
+/// Enforces:
+/// - finite value >= 1e-8 (rejects NaN, +/-inf, <= 0, -0.0, and values < 1e-8)
+/// - shortest fixed-point `std::to_chars` representation (no precision argument)
+/// - at most 8 fractional digits
+/// - at most 32 formatted ASCII characters (accepts 1e31, rejects 1e32)
+/// - bit-exact IEEE-754 round-trip via `std::from_chars`
+[[nodiscard]] std::optional<std::string> format_exact_decimal_ascii(double value);
+
 /// Atomically parses and validates a Binance Spot order response JSON object.
 /// On failure, all parsed response fields remain default-initialized and `error`
 /// describes the exact failure classification and field.
@@ -209,6 +221,7 @@ struct OmsClientConnectionOverride {
     bool force_timeout_before_dns_completion{false};
     bool force_timeout_before_connect_completion{false};
     bool force_timeout_before_handshake_completion{false};
+    bool force_hmac_failure{false};
     std::optional<QuantXCore::utils::HttpRetryPolicy> retry_policy = std::nullopt;
 };
 

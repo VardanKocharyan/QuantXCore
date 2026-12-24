@@ -1472,3 +1472,108 @@ TEST_F(BinanceRestClientTlsTest, FuturesParsedSnapshotFeedsDirectlyIntoOrderBook
     ASSERT_TRUE(book.get_best_bid().has_value());
     EXPECT_DOUBLE_EQ(book.get_best_bid()->price, 43000.80);
 }
+
+TEST_F(BinanceRestClientTlsTest, InvalidDepthRequestsFailBeforeAnyNetworkConnection) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 227);
+    LocalTlsHttpServer server(leaf, sample_depth_response());
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto spot_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        QuantXCore::config::TradingConfig{
+            QuantXCore::config::MarketType::Spot,
+            QuantXCore::config::Environment::SpotTestnet,
+        },
+        override_opts);
+
+    const auto bad_sym = spot_client->fetch_order_book_snapshot("BTCUSDT&limit=1", 5);
+    const auto bad_spot_limit = spot_client->fetch_order_book_snapshot("BTCUSDT", 5001);
+
+    auto futures_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        QuantXCore::config::TradingConfig{
+            QuantXCore::config::MarketType::UsdMFutures,
+            QuantXCore::config::Environment::FuturesTestnet,
+        },
+        std::move(override_opts));
+
+    const auto bad_futures_limit = futures_client->fetch_order_book_snapshot("BTCUSDT", 5000);
+    server.stop();
+
+    ASSERT_TRUE(bad_sym.has_error());
+    EXPECT_EQ(bad_sym.error().code, quantxcore::data::RestErrorCode::ValidationError);
+    EXPECT_EQ(bad_sym.error().field, "symbol");
+    EXPECT_EQ(bad_sym.error().attempts, 0u);
+
+    ASSERT_TRUE(bad_spot_limit.has_error());
+    EXPECT_EQ(bad_spot_limit.error().code, quantxcore::data::RestErrorCode::ValidationError);
+    EXPECT_EQ(bad_spot_limit.error().field, "limit");
+    EXPECT_EQ(bad_spot_limit.error().attempts, 0u);
+
+    ASSERT_TRUE(bad_futures_limit.has_error());
+    EXPECT_EQ(bad_futures_limit.error().code, quantxcore::data::RestErrorCode::ValidationError);
+    EXPECT_EQ(bad_futures_limit.error().field, "limit");
+    EXPECT_EQ(bad_futures_limit.error().attempts, 0u);
+
+    EXPECT_FALSE(server.http_request_received());
+}
+
+TEST_F(BinanceRestClientTlsTest, ValidSpotAndFuturesDepthLimitsReachServerWithExactTarget) {
+    // Spot boundary limit = 5000.
+    {
+        const auto leaf = make_test_leaf(
+            trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 228);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            QuantXCore::config::TradingConfig{
+                QuantXCore::config::MarketType::Spot,
+                QuantXCore::config::Environment::SpotTestnet,
+            },
+            std::move(override_opts));
+
+        const auto res = client->fetch_order_book_snapshot("BTCUSDT", 5000);
+        server.stop();
+
+        ASSERT_TRUE(res.ok()) << res.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_EQ(server.observed_target(), "/api/v3/depth?symbol=BTCUSDT&limit=5000");
+    }
+
+    // Futures allowed limit = 1000.
+    {
+        const auto leaf = make_test_leaf(
+            trusted_ca_, "demo-fapi.binance.com", "DNS:demo-fapi.binance.com", 229);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            QuantXCore::config::TradingConfig{
+                QuantXCore::config::MarketType::UsdMFutures,
+                QuantXCore::config::Environment::FuturesTestnet,
+            },
+            std::move(override_opts));
+
+        const auto res = client->fetch_order_book_snapshot("BTCUSDT_240628", 1000);
+        server.stop();
+
+        ASSERT_TRUE(res.ok()) << res.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_EQ(server.observed_target(), "/fapi/v1/depth?symbol=BTCUSDT_240628&limit=1000");
+    }
+}
