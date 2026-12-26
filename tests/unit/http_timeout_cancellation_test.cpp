@@ -12,6 +12,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,6 +22,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -1991,6 +1993,1180 @@ TEST_F(HttpTimeoutCancellationFixture,
     }
     cv.notify_all();
     shutdown_thread.join();
+}
+
+TEST(DnsResolverServiceLifecycleTest, NoexceptContractsArePreserved) {
+    static_assert(
+        noexcept(std::declval<QuantXCore::utils::DnsResolveJob&>().abandon()),
+        "DnsResolveJob::abandon() must remain noexcept");
+    static_assert(
+        noexcept(std::declval<QuantXCore::utils::DnsResolveJob&>().complete(
+            boost::system::error_code{}, std::vector<tcp::endpoint>{})),
+        "DnsResolveJob::complete() must remain noexcept");
+    static_assert(
+        noexcept(std::declval<DnsResolverService&>().shutdown()),
+        "DnsResolverService::shutdown() must remain noexcept");
+}
+
+TEST(DnsResolverServiceLifecycleTest,
+     ConcurrentExternalShutdownCallersWaitUntilWorkersAreJoined) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_worker = false;
+    std::promise<void> worker_entered;
+    auto worker_entered_future = worker_entered.get_future();
+    std::atomic<bool> worker_exiting{false};
+    std::promise<void> ext2_started;
+    auto ext2_started_future = ext2_started.get_future();
+    std::promise<bool> ext2_observed_worker_exited;
+    auto ext2_done_future = ext2_observed_worker_exited.get_future();
+
+    asio::io_context in_flight_ioc;
+    asio::io_context queued_ioc;
+    std::atomic<bool> queued_aborted{false};
+
+    auto resolver = std::make_unique<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            worker_entered.set_value();
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, 10s, [&] { return release_worker; });
+            worker_exiting.store(true, std::memory_order_release);
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    std::optional<std::jthread> ext1;
+    std::optional<std::jthread> ext2;
+    std::shared_ptr<QuantXCore::utils::DnsResolveJob> in_flight_job;
+    std::shared_ptr<QuantXCore::utils::DnsResolveJob> queued_job;
+
+    struct ReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& release;
+        std::shared_ptr<QuantXCore::utils::DnsResolveJob>& job1;
+        std::shared_ptr<QuantXCore::utils::DnsResolveJob>& job2;
+        ~ReleaseGuard() {
+            if (job1) {
+                job1->abandon();
+            }
+            if (job2) {
+                job2->abandon();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } release_guard{mu, cv, release_worker, in_flight_job, queued_job};
+
+    in_flight_job = resolver->submit(
+        in_flight_ioc, "in-flight.invalid", "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(in_flight_job, nullptr);
+    ASSERT_EQ(worker_entered_future.wait_for(2s), std::future_status::ready);
+
+    // Enqueue a second job so we can deterministically observe that ext1 has acquired
+    // `join_mu_`, extracted `workers_`, and aborted queued jobs before starting ext2.
+    queued_job = resolver->submit(
+        queued_ioc, "queued.invalid", "443",
+        [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+            queued_aborted.store(ec == boost::asio::error::operation_aborted,
+                                 std::memory_order_release);
+        });
+    ASSERT_NE(queued_job, nullptr);
+
+    ext1.emplace([&] { resolver->shutdown(); });
+
+    // Running `queued_ioc` blocks until ext1 posts `operation_aborted` for `queued_job`.
+    queued_ioc.run();
+    EXPECT_TRUE(queued_aborted.load(std::memory_order_acquire));
+
+    ext2.emplace([&] {
+        ext2_started.set_value();
+        resolver->shutdown();
+        ext2_observed_worker_exited.set_value(worker_exiting.load(std::memory_order_acquire));
+    });
+
+    ASSERT_EQ(ext2_started_future.wait_for(2s), std::future_status::ready);
+    // While the worker is still blocked, ext2 must remain blocked on `join_mu_`.
+    EXPECT_EQ(ext2_done_future.wait_for(60ms), std::future_status::timeout);
+    EXPECT_FALSE(worker_exiting.load(std::memory_order_acquire));
+
+    in_flight_job->abandon();
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        release_worker = true;
+    }
+    cv.notify_all();
+
+    ASSERT_EQ(ext2_done_future.wait_for(2s), std::future_status::ready);
+    EXPECT_TRUE(ext2_done_future.get());
+    ext1->join();
+    ext2->join();
+}
+
+TEST(DnsResolverServiceLifecycleTest, RepeatedSequentialShutdownWithZeroAndActiveWorkers) {
+    // 1. Zero workers ever started.
+    {
+        DnsResolverService resolver(/*worker_count=*/2, /*max_queue_size=*/4);
+        resolver.shutdown();
+        resolver.shutdown();
+        resolver.shutdown();
+
+        asio::io_context ioc;
+        boost::system::error_code observed_ec;
+        auto job = resolver.submit(
+            ioc, "after-shutdown.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) { observed_ec = ec; });
+        EXPECT_EQ(job, nullptr);
+        ioc.run();
+        EXPECT_EQ(observed_ec, boost::asio::error::operation_aborted);
+    }
+
+    // 2. Active workers started and exercised before repeated shutdowns.
+    {
+        std::atomic<int> resolve_calls{0};
+        DnsResolverService resolver(
+            /*worker_count=*/2,
+            /*max_queue_size=*/4,
+            [&](const std::string&, const std::string&, std::vector<tcp::endpoint>& out) {
+                resolve_calls.fetch_add(1, std::memory_order_relaxed);
+                out.emplace_back(asio::ip::make_address_v4("127.0.0.1"), 443);
+                return boost::system::error_code{};
+            });
+
+        asio::io_context ioc;
+        bool completed = false;
+        auto job = resolver.submit(
+            ioc, "active.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint> eps) {
+                EXPECT_FALSE(ec);
+                EXPECT_EQ(eps.size(), 1U);
+                completed = true;
+            });
+        ASSERT_NE(job, nullptr);
+        ioc.run();
+        EXPECT_TRUE(completed);
+        EXPECT_EQ(resolve_calls.load(std::memory_order_relaxed), 1);
+
+        resolver.shutdown();
+        resolver.shutdown();
+        resolver.shutdown();
+
+        asio::io_context post_ioc;
+        boost::system::error_code observed_ec;
+        auto rejected = resolver.submit(
+            post_ioc, "after-shutdown.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) { observed_ec = ec; });
+        EXPECT_EQ(rejected, nullptr);
+        post_ioc.run();
+        EXPECT_EQ(observed_ec, boost::asio::error::operation_aborted);
+    }
+}
+
+TEST(DnsResolverServiceLifecycleTest, WorkerInitiatedShutdownFollowedByExternalShutdown) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool allow_worker_shutdown = false;
+    bool release_worker = false;
+    std::promise<void> worker_entered;
+    auto worker_entered_future = worker_entered.get_future();
+    std::promise<void> worker_shutdown_returned;
+    auto worker_shutdown_returned_future = worker_shutdown_returned.get_future();
+    std::atomic<bool> worker_exiting{false};
+    std::promise<bool> ext_observed_worker_exited;
+    auto ext_done_future = ext_observed_worker_exited.get_future();
+
+    asio::io_context in_flight_ioc;
+    asio::io_context queued_ioc;
+    boost::system::error_code queued_ec;
+
+    std::unique_ptr<DnsResolverService> resolver;
+    resolver = std::make_unique<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            worker_entered.set_value();
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait_for(lock, 10s, [&] { return allow_worker_shutdown; });
+            }
+            // Worker-initiated shutdown must not self-join or acquire `join_mu_`.
+            resolver->shutdown();
+            worker_shutdown_returned.set_value();
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait_for(lock, 10s, [&] { return release_worker; });
+            }
+            worker_exiting.store(true, std::memory_order_release);
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    std::optional<std::jthread> ext_shutdown;
+    std::shared_ptr<QuantXCore::utils::DnsResolveJob> in_flight_job;
+    std::shared_ptr<QuantXCore::utils::DnsResolveJob> queued_job;
+
+    struct ReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& allow_shutdown;
+        bool& release;
+        std::shared_ptr<QuantXCore::utils::DnsResolveJob>& job1;
+        std::shared_ptr<QuantXCore::utils::DnsResolveJob>& job2;
+        ~ReleaseGuard() {
+            if (job1) {
+                job1->abandon();
+            }
+            if (job2) {
+                job2->abandon();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                allow_shutdown = true;
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } release_guard{mu, cv, allow_worker_shutdown, release_worker, in_flight_job, queued_job};
+
+    in_flight_job = resolver->submit(
+        in_flight_ioc, "in-flight.invalid", "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(in_flight_job, nullptr);
+    ASSERT_EQ(worker_entered_future.wait_for(2s), std::future_status::ready);
+
+    // Queue a second job that worker-initiated shutdown must abort.
+    queued_job = resolver->submit(
+        queued_ioc, "queued.invalid", "443",
+        [&](boost::system::error_code ec, std::vector<tcp::endpoint>) { queued_ec = ec; });
+    ASSERT_NE(queued_job, nullptr);
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        allow_worker_shutdown = true;
+    }
+    cv.notify_all();
+
+    ASSERT_EQ(worker_shutdown_returned_future.wait_for(2s), std::future_status::ready);
+    queued_ioc.run();
+    EXPECT_EQ(queued_ec, boost::asio::error::operation_aborted);
+
+    // Subsequent external shutdown must still join the worker thread.
+    ext_shutdown.emplace([&] {
+        resolver->shutdown();
+        ext_observed_worker_exited.set_value(worker_exiting.load(std::memory_order_acquire));
+    });
+
+    EXPECT_EQ(ext_done_future.wait_for(60ms), std::future_status::timeout);
+
+    in_flight_job->abandon();
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        release_worker = true;
+    }
+    cv.notify_all();
+
+    ASSERT_EQ(ext_done_future.wait_for(2s), std::future_status::ready);
+    EXPECT_TRUE(ext_done_future.get());
+    ext_shutdown->join();
+}
+
+TEST(DnsResolverServiceLifecycleTest,
+     ExternalShutdownFirstThenWorkerInitiatedShutdownDoesNotDeadlock) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool trigger_worker_shutdown = false;
+    std::promise<void> worker_entered;
+    auto worker_entered_future = worker_entered.get_future();
+    std::promise<void> worker_shutdown_returned;
+    auto worker_shutdown_returned_future = worker_shutdown_returned.get_future();
+
+    asio::io_context in_flight_ioc;
+    asio::io_context queued_ioc;
+    boost::system::error_code queued_ec;
+
+    std::unique_ptr<DnsResolverService> resolver;
+    resolver = std::make_unique<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            worker_entered.set_value();
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait_for(lock, 10s, [&] { return trigger_worker_shutdown; });
+            }
+            // External caller is already holding `join_mu_` and waiting in `w.join()`.
+            // Worker-initiated shutdown must bypass `join_mu_` and return without deadlock.
+            resolver->shutdown();
+            worker_shutdown_returned.set_value();
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    std::optional<std::jthread> ext_shutdown;
+    std::shared_ptr<QuantXCore::utils::DnsResolveJob> in_flight_job;
+    std::shared_ptr<QuantXCore::utils::DnsResolveJob> queued_job;
+
+    struct ReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& trigger;
+        std::shared_ptr<QuantXCore::utils::DnsResolveJob>& job1;
+        std::shared_ptr<QuantXCore::utils::DnsResolveJob>& job2;
+        ~ReleaseGuard() {
+            if (job1) {
+                job1->abandon();
+            }
+            if (job2) {
+                job2->abandon();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                trigger = true;
+            }
+            cv.notify_all();
+        }
+    } release_guard{mu, cv, trigger_worker_shutdown, in_flight_job, queued_job};
+
+    in_flight_job = resolver->submit(
+        in_flight_ioc, "in-flight.invalid", "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(in_flight_job, nullptr);
+    ASSERT_EQ(worker_entered_future.wait_for(2s), std::future_status::ready);
+
+    // Queued job lets us prove external shutdown has acquired `join_mu_` and entered join phase.
+    queued_job = resolver->submit(
+        queued_ioc, "queued.invalid", "443",
+        [&](boost::system::error_code ec, std::vector<tcp::endpoint>) { queued_ec = ec; });
+    ASSERT_NE(queued_job, nullptr);
+
+    ext_shutdown.emplace([&] { resolver->shutdown(); });
+
+    queued_ioc.run();
+    EXPECT_EQ(queued_ec, boost::asio::error::operation_aborted);
+
+    in_flight_job->abandon();
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        trigger_worker_shutdown = true;
+    }
+    cv.notify_all();
+
+    ASSERT_EQ(worker_shutdown_returned_future.wait_for(2s), std::future_status::ready);
+    ext_shutdown->join();
+}
+
+TEST(DnsResolverServiceLifecycleTest, FirstWorkerCreationFailurePropagatesAndRecovers) {
+    std::atomic<int> spawn_attempts{0};
+    std::atomic<int> resolve_calls{0};
+
+    QuantXCore::utils::detail::DnsResolverTestOptions opts;
+    opts.worker_count = 2;
+    opts.max_queue_size = 4;
+    opts.custom_resolve_fn =
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>& out) {
+            resolve_calls.fetch_add(1, std::memory_order_relaxed);
+            out.emplace_back(asio::ip::make_address_v4("127.0.0.1"), 443);
+            return boost::system::error_code{};
+        };
+    opts.worker_spawn_fn = [&](std::function<void()> entry) -> std::thread {
+        const int attempt = spawn_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (attempt == 1) {
+            throw std::system_error(
+                std::make_error_code(std::errc::resource_unavailable_try_again),
+                "simulated first-worker spawn failure");
+        }
+        return std::thread(std::move(entry));
+    };
+
+    auto resolver = QuantXCore::utils::detail::make_dns_resolver_service_for_test(std::move(opts));
+
+    // First submit fails with std::system_error and must NOT enqueue the job.
+    asio::io_context failed_ioc;
+    bool failed_cb_called = false;
+    EXPECT_THROW(
+        (void)resolver->submit(
+            failed_ioc, "first-fail.invalid", "443",
+            [&](boost::system::error_code, std::vector<tcp::endpoint>) {
+                failed_cb_called = true;
+            }),
+        std::system_error);
+    failed_ioc.run();
+    EXPECT_FALSE(failed_cb_called);
+    EXPECT_EQ(resolve_calls.load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 1);
+
+    // Subsequent submit immediately recovers and spawns all workers.
+    asio::io_context ok_ioc;
+    bool ok_cb_called = false;
+    auto job = resolver->submit(
+        ok_ioc, "recovered.invalid", "443",
+        [&](boost::system::error_code ec, std::vector<tcp::endpoint> eps) {
+            EXPECT_FALSE(ec);
+            EXPECT_EQ(eps.size(), 1U);
+            ok_cb_called = true;
+        });
+    ASSERT_NE(job, nullptr);
+    ok_ioc.run();
+    EXPECT_TRUE(ok_cb_called);
+    EXPECT_EQ(resolve_calls.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 3);
+
+    resolver->shutdown();
+}
+
+TEST(DnsResolverServiceLifecycleTest, NonSystemErrorSpawnFailurePropagatesAndPreservesWorkers) {
+    std::atomic<int> spawn_attempts{0};
+    std::atomic<int> resolve_calls{0};
+
+    QuantXCore::utils::detail::DnsResolverTestOptions opts;
+    opts.worker_count = 2;
+    opts.max_queue_size = 4;
+    opts.custom_resolve_fn =
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>& out) {
+            resolve_calls.fetch_add(1, std::memory_order_relaxed);
+            out.emplace_back(asio::ip::make_address_v4("127.0.0.1"), 443);
+            return boost::system::error_code{};
+        };
+    opts.worker_spawn_fn = [&](std::function<void()> entry) -> std::thread {
+        const int attempt = spawn_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (attempt == 2) {
+            throw std::runtime_error("unexpected non-system_error during spawn");
+        }
+        return std::thread(std::move(entry));
+    };
+
+    auto resolver = QuantXCore::utils::detail::make_dns_resolver_service_for_test(std::move(opts));
+
+    asio::io_context ioc;
+    bool cb_called = false;
+    EXPECT_THROW(
+        (void)resolver->submit(
+            ioc, "partial-runtime-error.invalid", "443",
+            [&](boost::system::error_code, std::vector<tcp::endpoint>) { cb_called = true; }),
+        std::runtime_error);
+    ioc.run();
+    EXPECT_FALSE(cb_called);
+    EXPECT_EQ(resolve_calls.load(std::memory_order_relaxed), 0);
+
+    // Worker 1 was preserved and must be joined cleanly without hanging or terminating.
+    resolver->shutdown();
+}
+
+TEST(DnsResolverServiceLifecycleTest, PartialStartupCooldownThrottlingAndPoolRecovery) {
+    std::atomic<int> spawn_attempts{0};
+    std::atomic<int> live_workers{0};
+
+    std::mutex barrier_mu;
+    std::condition_variable barrier_cv;
+    int concurrent_in_resolve = 0;
+    int peak_concurrent_in_resolve = 0;
+    bool hold_for_concurrency_check = false;
+    bool release_concurrency_check = false;
+
+    QuantXCore::utils::detail::DnsResolverTestOptions opts;
+    opts.worker_count = 3;
+    opts.max_queue_size = 8;
+    // Generous cooldown window avoids spurious expiry under TSan/CI scheduling jitter
+    // while still exercising cooldown throttling and post-cooldown recovery.
+    constexpr auto kCooldown = 250ms;
+    opts.worker_spawn_retry_cooldown = kCooldown;
+    opts.custom_resolve_fn =
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>& out) {
+            {
+                std::unique_lock<std::mutex> lock(barrier_mu);
+                if (hold_for_concurrency_check) {
+                    ++concurrent_in_resolve;
+                    peak_concurrent_in_resolve =
+                        std::max(peak_concurrent_in_resolve, concurrent_in_resolve);
+                    barrier_cv.notify_all();
+                    barrier_cv.wait_for(lock, 5s, [&] { return release_concurrency_check; });
+                    --concurrent_in_resolve;
+                }
+            }
+            out.emplace_back(asio::ip::make_address_v4("127.0.0.1"), 443);
+            return boost::system::error_code{};
+        };
+    opts.worker_spawn_fn = [&](std::function<void()> entry) -> std::thread {
+        const int attempt = spawn_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (attempt == 2) {
+            throw std::system_error(
+                std::make_error_code(std::errc::resource_unavailable_try_again),
+                "simulated second-worker spawn failure");
+        }
+        live_workers.fetch_add(1, std::memory_order_relaxed);
+        return std::thread(std::move(entry));
+    };
+
+    asio::io_context conc_ioc;
+    int completed_count = 0;
+
+    auto resolver = QuantXCore::utils::detail::make_dns_resolver_service_for_test(std::move(opts));
+
+    std::vector<std::shared_ptr<QuantXCore::utils::DnsResolveJob>> conc_jobs;
+    struct BarrierReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& release;
+        std::vector<std::shared_ptr<QuantXCore::utils::DnsResolveJob>>& jobs;
+        ~BarrierReleaseGuard() {
+            for (const auto& job : jobs) {
+                if (job) {
+                    job->abandon();
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } barrier_guard{barrier_mu, barrier_cv, release_concurrency_check, conc_jobs};
+
+    // 1. Partial startup: worker 1 succeeds, worker 2 fails -> degraded mode with 1 worker.
+    std::chrono::steady_clock::time_point failure_anchor{};
+    {
+        asio::io_context ioc;
+        bool done = false;
+        auto job = resolver->submit(
+            ioc, "degraded-1.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint> eps) {
+                EXPECT_FALSE(ec);
+                EXPECT_EQ(eps.size(), 1U);
+                done = true;
+            });
+        failure_anchor = std::chrono::steady_clock::now();
+        ASSERT_NE(job, nullptr);
+        ioc.run();
+        EXPECT_TRUE(done);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 2);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 1);
+    }
+
+    // 2. Immediate retry within cooldown is throttled (no new spawn attempts).
+    {
+        asio::io_context ioc;
+        bool done = false;
+        auto job = resolver->submit(
+            ioc, "degraded-2.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint> eps) {
+                EXPECT_FALSE(ec);
+                EXPECT_EQ(eps.size(), 1U);
+                done = true;
+            });
+        ASSERT_NE(job, nullptr);
+        ioc.run();
+        EXPECT_TRUE(done);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 2);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 1);
+    }
+
+    // 3. Wait past cooldown and submit: pool tops up to full 3 workers.
+    std::this_thread::sleep_until(failure_anchor + kCooldown + 25ms);
+    {
+        asio::io_context ioc;
+        bool done = false;
+        auto job = resolver->submit(
+            ioc, "topup.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint> eps) {
+                EXPECT_FALSE(ec);
+                EXPECT_EQ(eps.size(), 1U);
+                done = true;
+            });
+        ASSERT_NE(job, nullptr);
+        ioc.run();
+        EXPECT_TRUE(done);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 4);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 3);
+    }
+
+    // 4. Verify all 3 recovered workers execute concurrently and no further spawns occur.
+    {
+        std::lock_guard<std::mutex> lock(barrier_mu);
+        hold_for_concurrency_check = true;
+    }
+    for (int i = 0; i < 3; ++i) {
+        conc_jobs.push_back(resolver->submit(
+            conc_ioc, "concurrent.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+                EXPECT_FALSE(ec);
+                ++completed_count;
+            }));
+        ASSERT_NE(conc_jobs.back(), nullptr);
+    }
+    {
+        std::unique_lock<std::mutex> lock(barrier_mu);
+        ASSERT_TRUE(barrier_cv.wait_for(lock, 2s, [&] { return concurrent_in_resolve == 3; }));
+        release_concurrency_check = true;
+    }
+    barrier_cv.notify_all();
+    conc_ioc.run();
+
+    EXPECT_EQ(completed_count, 3);
+    EXPECT_EQ(peak_concurrent_in_resolve, 3);
+    EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 4);
+
+    resolver->shutdown();
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       HttpsTransportFirstWorkerFailureReturnsPromptNetworkErrorThenRecovers) {
+    ControllableTlsServer server(
+        spot_leaf_, {{ConnectionScript::RespondOk, kValidDepthSnapshotJson}});
+
+    std::atomic<int> spawn_attempts{0};
+    QuantXCore::utils::detail::DnsResolverTestOptions opts;
+    opts.worker_count = 1;
+    opts.max_queue_size = 4;
+    opts.custom_resolve_fn =
+        [port = server.port()](const std::string&,
+                               const std::string&,
+                               std::vector<tcp::endpoint>& out) {
+            out.emplace_back(asio::ip::make_address_v4("127.0.0.1"), port);
+            return boost::system::error_code{};
+        };
+    opts.worker_spawn_fn = [&](std::function<void()> entry) -> std::thread {
+        const int attempt = spawn_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (attempt == 1) {
+            throw std::system_error(
+                std::make_error_code(std::errc::resource_unavailable_try_again),
+                "simulated first-worker spawn failure");
+        }
+        return std::thread(std::move(entry));
+    };
+
+    std::shared_ptr<DnsResolverService> resolver =
+        QuantXCore::utils::detail::make_dns_resolver_service_for_test(std::move(opts));
+
+    ssl::context ssl_ctx(ssl::context::tlsv12_client);
+    ssl_ctx.load_verify_file(ca_path_.string());
+    ssl_ctx.set_verify_mode(ssl::verify_peer);
+
+    HttpsRequest req;
+    req.method = http::verb::get;
+    req.connect_host = "testnet.binance.vision";
+    req.connect_port = std::to_string(server.port());
+    req.tls_host = "testnet.binance.vision";
+    req.host_header = "testnet.binance.vision";
+    req.target = "/api/v3/depth?symbol=BTCUSDT&limit=10";
+    req.timeouts = HttpTimeoutConfig{5000ms, 500ms, 500ms, 500ms, 500ms, 500ms};
+    req.test_hooks.custom_dns_resolver = resolver;
+
+    // 1. First request fails promptly as NetworkError (not waiting for 5000ms dns_timeout).
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const auto result = QuantXCore::utils::execute_https_request(ssl_ctx, req);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        ASSERT_TRUE(std::holds_alternative<HttpsError>(result));
+        const auto& err = std::get<HttpsError>(result);
+        EXPECT_EQ(err.code, HttpsErrorCode::NetworkError);
+        EXPECT_LT(elapsed, 500ms);
+        EXPECT_EQ(server.accepted_connections(), 0);
+    }
+
+    // 2. Subsequent request succeeds after worker spawn recovers.
+    {
+        const auto result = QuantXCore::utils::execute_https_request(ssl_ctx, req);
+        ASSERT_TRUE(std::holds_alternative<HttpsResponse>(result));
+        const auto& resp = std::get<HttpsResponse>(result);
+        EXPECT_EQ(resp.status, 200U);
+        EXPECT_EQ(resp.body, kValidDepthSnapshotJson);
+        EXPECT_EQ(server.accepted_connections(), 1);
+    }
+}
+
+TEST(DnsResolverServiceLifecycleTest,
+     PartialStartupBadAllocPropagatesPreservesWorkersAndRecovers) {
+    std::atomic<int> spawn_attempts{0};
+    std::atomic<int> live_workers{0};
+
+    std::mutex barrier_mu;
+    std::condition_variable barrier_cv;
+    int concurrent_in_resolve = 0;
+    int peak_concurrent_in_resolve = 0;
+    bool hold_for_concurrency_check = false;
+    bool release_concurrency_check = false;
+
+    QuantXCore::utils::detail::DnsResolverTestOptions opts;
+    opts.worker_count = 2;
+    opts.max_queue_size = 4;
+    opts.worker_spawn_retry_cooldown = 500ms;
+    opts.custom_resolve_fn =
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>& out) {
+            {
+                std::unique_lock<std::mutex> lock(barrier_mu);
+                if (hold_for_concurrency_check) {
+                    ++concurrent_in_resolve;
+                    peak_concurrent_in_resolve =
+                        std::max(peak_concurrent_in_resolve, concurrent_in_resolve);
+                    barrier_cv.notify_all();
+                    barrier_cv.wait_for(lock, 5s, [&] { return release_concurrency_check; });
+                    --concurrent_in_resolve;
+                }
+            }
+            out.emplace_back(asio::ip::make_address_v4("127.0.0.1"), 443);
+            return boost::system::error_code{};
+        };
+    opts.worker_spawn_fn = [&](std::function<void()> entry) -> std::thread {
+        const int attempt = spawn_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (attempt == 2) {
+            throw std::bad_alloc();
+        }
+        live_workers.fetch_add(1, std::memory_order_relaxed);
+        return std::thread(std::move(entry));
+    };
+
+    asio::io_context conc_ioc;
+    int completed_count = 0;
+
+    auto resolver = QuantXCore::utils::detail::make_dns_resolver_service_for_test(std::move(opts));
+
+    std::vector<std::shared_ptr<QuantXCore::utils::DnsResolveJob>> conc_jobs;
+    struct BarrierReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& release;
+        std::vector<std::shared_ptr<QuantXCore::utils::DnsResolveJob>>& jobs;
+        ~BarrierReleaseGuard() {
+            for (const auto& job : jobs) {
+                if (job) {
+                    job->abandon();
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } barrier_guard{barrier_mu, barrier_cv, release_concurrency_check, conc_jobs};
+
+    // 1. Worker 1 spawns, worker 2 throws std::bad_alloc -> propagates, job not enqueued.
+    {
+        asio::io_context failed_ioc;
+        bool cb_called = false;
+        EXPECT_THROW(
+            (void)resolver->submit(
+                failed_ioc, "bad-alloc.invalid", "443",
+                [&](boost::system::error_code, std::vector<tcp::endpoint>) { cb_called = true; }),
+            std::bad_alloc);
+        failed_ioc.run();
+        EXPECT_FALSE(cb_called);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 2);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 1);
+    }
+
+    // 2. Subsequent submit immediately recovers without waiting for system_error cooldown
+    //    and tops up from 1 preserved worker to 2 workers.
+    {
+        asio::io_context ok_ioc;
+        bool ok_done = false;
+        auto job = resolver->submit(
+            ok_ioc, "recovered-after-bad-alloc.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint> eps) {
+                EXPECT_FALSE(ec);
+                EXPECT_EQ(eps.size(), 1U);
+                ok_done = true;
+            });
+        ASSERT_NE(job, nullptr);
+        ok_ioc.run();
+        EXPECT_TRUE(ok_done);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 3);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 2);
+    }
+
+    // 3. Verify both workers (preserved worker 1 + recovered worker 2) execute concurrently.
+    {
+        std::lock_guard<std::mutex> lock(barrier_mu);
+        hold_for_concurrency_check = true;
+    }
+    for (int i = 0; i < 2; ++i) {
+        conc_jobs.push_back(resolver->submit(
+            conc_ioc, "concurrent-after-bad-alloc.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+                EXPECT_FALSE(ec);
+                ++completed_count;
+            }));
+        ASSERT_NE(conc_jobs.back(), nullptr);
+    }
+    {
+        std::unique_lock<std::mutex> lock(barrier_mu);
+        ASSERT_TRUE(barrier_cv.wait_for(lock, 2s, [&] { return concurrent_in_resolve == 2; }));
+        release_concurrency_check = true;
+    }
+    barrier_cv.notify_all();
+    conc_ioc.run();
+
+    EXPECT_EQ(completed_count, 2);
+    EXPECT_EQ(peak_concurrent_in_resolve, 2);
+    EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 3);
+
+    resolver->shutdown();
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       HttpsTransportBadAllocDuringWorkerSpawnPropagatesAndRecovers) {
+    ControllableTlsServer server(
+        spot_leaf_, {{ConnectionScript::RespondOk, kValidDepthSnapshotJson}});
+
+    std::atomic<int> spawn_attempts{0};
+    QuantXCore::utils::detail::DnsResolverTestOptions opts;
+    opts.worker_count = 2;
+    opts.max_queue_size = 4;
+    opts.custom_resolve_fn =
+        [port = server.port()](const std::string&,
+                               const std::string&,
+                               std::vector<tcp::endpoint>& out) {
+            out.emplace_back(asio::ip::make_address_v4("127.0.0.1"), port);
+            return boost::system::error_code{};
+        };
+    opts.worker_spawn_fn = [&](std::function<void()> entry) -> std::thread {
+        const int attempt = spawn_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (attempt == 2) {
+            throw std::bad_alloc();
+        }
+        return std::thread(std::move(entry));
+    };
+
+    std::shared_ptr<DnsResolverService> resolver =
+        QuantXCore::utils::detail::make_dns_resolver_service_for_test(std::move(opts));
+
+    ssl::context ssl_ctx(ssl::context::tlsv12_client);
+    ssl_ctx.load_verify_file(ca_path_.string());
+    ssl_ctx.set_verify_mode(ssl::verify_peer);
+
+    HttpsRequest req;
+    req.method = http::verb::get;
+    req.connect_host = "testnet.binance.vision";
+    req.connect_port = std::to_string(server.port());
+    req.tls_host = "testnet.binance.vision";
+    req.host_header = "testnet.binance.vision";
+    req.target = "/api/v3/depth?symbol=BTCUSDT&limit=10";
+    req.timeouts = HttpTimeoutConfig{5000ms, 500ms, 500ms, 500ms, 500ms, 500ms};
+    req.test_hooks.custom_dns_resolver = resolver;
+
+    // 1. std::bad_alloc must propagate out of execute_https_request() promptly (not converted
+    //    to HttpsError and not waiting for the 5000ms dns_timeout).
+    {
+        const auto start = std::chrono::steady_clock::now();
+        EXPECT_THROW((void)QuantXCore::utils::execute_https_request(ssl_ctx, req), std::bad_alloc);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        EXPECT_LT(elapsed, 500ms);
+        EXPECT_EQ(server.accepted_connections(), 0);
+    }
+
+    // 2. Subsequent request succeeds after worker 2 spawns cleanly.
+    {
+        const auto result = QuantXCore::utils::execute_https_request(ssl_ctx, req);
+        ASSERT_TRUE(std::holds_alternative<HttpsResponse>(result));
+        const auto& resp = std::get<HttpsResponse>(result);
+        EXPECT_EQ(resp.status, 200U);
+        EXPECT_EQ(resp.body, kValidDepthSnapshotJson);
+        EXPECT_EQ(server.accepted_connections(), 1);
+    }
+}
+
+TEST(DnsResolverServiceLifecycleTest,
+     ConsecutivePartialTopUpFailuresResetCooldownAndEventuallyRecover) {
+    std::atomic<int> spawn_attempts{0};
+    std::atomic<int> live_workers{0};
+
+    std::mutex barrier_mu;
+    std::condition_variable barrier_cv;
+    int concurrent_in_resolve = 0;
+    int peak_concurrent_in_resolve = 0;
+    bool hold_for_concurrency_check = false;
+    bool release_concurrency_check = false;
+
+    constexpr auto kCooldown = 200ms;
+
+    QuantXCore::utils::detail::DnsResolverTestOptions opts;
+    opts.worker_count = 3;
+    opts.max_queue_size = 8;
+    opts.worker_spawn_retry_cooldown = kCooldown;
+    opts.custom_resolve_fn =
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>& out) {
+            {
+                std::unique_lock<std::mutex> lock(barrier_mu);
+                if (hold_for_concurrency_check) {
+                    ++concurrent_in_resolve;
+                    peak_concurrent_in_resolve =
+                        std::max(peak_concurrent_in_resolve, concurrent_in_resolve);
+                    barrier_cv.notify_all();
+                    barrier_cv.wait_for(lock, 5s, [&] { return release_concurrency_check; });
+                    --concurrent_in_resolve;
+                }
+            }
+            out.emplace_back(asio::ip::make_address_v4("127.0.0.1"), 443);
+            return boost::system::error_code{};
+        };
+    opts.worker_spawn_fn = [&](std::function<void()> entry) -> std::thread {
+        const int attempt = spawn_attempts.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (attempt == 2 || attempt == 4) {
+            throw std::system_error(
+                std::make_error_code(std::errc::resource_unavailable_try_again),
+                "simulated consecutive partial worker spawn failure");
+        }
+        live_workers.fetch_add(1, std::memory_order_relaxed);
+        return std::thread(std::move(entry));
+    };
+
+    asio::io_context conc_ioc;
+    int completed_count = 0;
+
+    auto resolver = QuantXCore::utils::detail::make_dns_resolver_service_for_test(std::move(opts));
+
+    std::vector<std::shared_ptr<QuantXCore::utils::DnsResolveJob>> conc_jobs;
+    struct BarrierReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& release;
+        std::vector<std::shared_ptr<QuantXCore::utils::DnsResolveJob>>& jobs;
+        ~BarrierReleaseGuard() {
+            for (const auto& job : jobs) {
+                if (job) {
+                    job->abandon();
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } barrier_guard{barrier_mu, barrier_cv, release_concurrency_check, conc_jobs};
+
+    // 1. Initial partial startup: worker 1 succeeds, attempt 2 fails -> 1 worker, cooldown #1.
+    std::chrono::steady_clock::time_point failure_1_anchor{};
+    {
+        asio::io_context ioc;
+        bool done = false;
+        auto job = resolver->submit(
+            ioc, "partial-1.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+                EXPECT_FALSE(ec);
+                done = true;
+            });
+        failure_1_anchor = std::chrono::steady_clock::now();
+        ASSERT_NE(job, nullptr);
+        ioc.run();
+        EXPECT_TRUE(done);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 2);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 1);
+    }
+
+    // 2. Within cooldown #1: throttled.
+    {
+        asio::io_context ioc;
+        bool done = false;
+        auto job = resolver->submit(
+            ioc, "throttled-1.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+                EXPECT_FALSE(ec);
+                done = true;
+            });
+        ASSERT_NE(job, nullptr);
+        ioc.run();
+        EXPECT_TRUE(done);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 2);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 1);
+    }
+
+    // 3. Past cooldown #1: worker 2 succeeds (attempt 3), worker 3 fails (attempt 4) ->
+    //    2 live workers, cooldown #2 armed.
+    std::this_thread::sleep_until(failure_1_anchor + kCooldown + 25ms);
+    std::chrono::steady_clock::time_point failure_2_anchor{};
+    {
+        asio::io_context ioc;
+        bool done = false;
+        auto job = resolver->submit(
+            ioc, "partial-2.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+                EXPECT_FALSE(ec);
+                done = true;
+            });
+        failure_2_anchor = std::chrono::steady_clock::now();
+        ASSERT_NE(job, nullptr);
+        ioc.run();
+        EXPECT_TRUE(done);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 4);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 2);
+    }
+
+    // 4. Immediately within cooldown #2: throttled again (proves cooldown reset).
+    {
+        asio::io_context ioc;
+        bool done = false;
+        auto job = resolver->submit(
+            ioc, "throttled-2.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+                EXPECT_FALSE(ec);
+                done = true;
+            });
+        ASSERT_NE(job, nullptr);
+        ioc.run();
+        EXPECT_TRUE(done);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 4);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 2);
+    }
+
+    // 5. Past cooldown #2: worker 3 succeeds (attempt 5) -> full 3-worker recovery.
+    std::this_thread::sleep_until(failure_2_anchor + kCooldown + 25ms);
+    {
+        asio::io_context ioc;
+        bool done = false;
+        auto job = resolver->submit(
+            ioc, "recovered-3.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+                EXPECT_FALSE(ec);
+                done = true;
+            });
+        ASSERT_NE(job, nullptr);
+        ioc.run();
+        EXPECT_TRUE(done);
+        EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 5);
+        EXPECT_EQ(live_workers.load(std::memory_order_relaxed), 3);
+    }
+
+    // 6. Verify all 3 workers run concurrently and no further spawns occur.
+    {
+        std::lock_guard<std::mutex> lock(barrier_mu);
+        hold_for_concurrency_check = true;
+    }
+    for (int i = 0; i < 3; ++i) {
+        conc_jobs.push_back(resolver->submit(
+            conc_ioc, "concurrent-3.invalid", "443",
+            [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+                EXPECT_FALSE(ec);
+                ++completed_count;
+            }));
+        ASSERT_NE(conc_jobs.back(), nullptr);
+    }
+    {
+        std::unique_lock<std::mutex> lock(barrier_mu);
+        ASSERT_TRUE(barrier_cv.wait_for(lock, 2s, [&] { return concurrent_in_resolve == 3; }));
+        release_concurrency_check = true;
+    }
+    barrier_cv.notify_all();
+    conc_ioc.run();
+
+    EXPECT_EQ(completed_count, 3);
+    EXPECT_EQ(peak_concurrent_in_resolve, 3);
+    EXPECT_EQ(spawn_attempts.load(std::memory_order_relaxed), 5);
+
+    resolver->shutdown();
+}
+
+TEST(DnsResolverServiceLifecycleTest,
+     WorkerOfServiceACallingShutdownOnServiceBJoinsServiceBExternally) {
+    std::mutex mu_b;
+    std::condition_variable cv_b;
+    bool release_b = false;
+    std::promise<void> b_entered;
+    auto b_entered_future = b_entered.get_future();
+    std::atomic<bool> b_exiting{false};
+    std::promise<bool> a_observed_b_exited;
+    auto a_done_future = a_observed_b_exited.get_future();
+
+    asio::io_context b_in_flight_ioc;
+    asio::io_context b_queued_ioc;
+    boost::system::error_code b_queued_ec;
+    asio::io_context a_ioc;
+
+    auto service_b = std::make_unique<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            b_entered.set_value();
+            std::unique_lock<std::mutex> lock(mu_b);
+            cv_b.wait_for(lock, 10s, [&] { return release_b; });
+            b_exiting.store(true, std::memory_order_release);
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    auto service_a = std::make_unique<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            // Worker of service A calling shutdown() on distinct service B must take the
+            // external shutdown path and block until service B's worker has been joined.
+            service_b->shutdown();
+            a_observed_b_exited.set_value(b_exiting.load(std::memory_order_acquire));
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    std::shared_ptr<QuantXCore::utils::DnsResolveJob> b_in_flight_job;
+    std::shared_ptr<QuantXCore::utils::DnsResolveJob> b_queued_job;
+    std::shared_ptr<QuantXCore::utils::DnsResolveJob> a_job;
+
+    struct ReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& release;
+        std::shared_ptr<QuantXCore::utils::DnsResolveJob>& job_b;
+        std::shared_ptr<QuantXCore::utils::DnsResolveJob>& job_b_queued;
+        std::shared_ptr<QuantXCore::utils::DnsResolveJob>& job_a;
+        ~ReleaseGuard() {
+            if (job_b) {
+                job_b->abandon();
+            }
+            if (job_b_queued) {
+                job_b_queued->abandon();
+            }
+            if (job_a) {
+                job_a->abandon();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } release_guard{mu_b, cv_b, release_b, b_in_flight_job, b_queued_job, a_job};
+
+    b_in_flight_job = service_b->submit(
+        b_in_flight_ioc, "b-in-flight.invalid", "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(b_in_flight_job, nullptr);
+    ASSERT_EQ(b_entered_future.wait_for(2s), std::future_status::ready);
+
+    // Queue a second job on service B so we deterministically observe that service A's worker
+    // has entered service_b->shutdown(), acquired B's join_mu_, and aborted B's queued job.
+    b_queued_job = service_b->submit(
+        b_queued_ioc, "b-queued.invalid", "443",
+        [&](boost::system::error_code ec, std::vector<tcp::endpoint>) { b_queued_ec = ec; });
+    ASSERT_NE(b_queued_job, nullptr);
+
+    a_job = service_a->submit(
+        a_ioc, "trigger-b-shutdown.invalid", "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(a_job, nullptr);
+
+    // Blocks until service A's worker posts operation_aborted for b_queued_job.
+    b_queued_ioc.run();
+    EXPECT_EQ(b_queued_ec, boost::asio::error::operation_aborted);
+
+    // While service B's worker is still blocked, service A's worker must remain blocked in
+    // service_b->shutdown() waiting to join B's worker.
+    EXPECT_EQ(a_done_future.wait_for(60ms), std::future_status::timeout);
+    EXPECT_FALSE(b_exiting.load(std::memory_order_acquire));
+
+    b_in_flight_job->abandon();
+    {
+        std::lock_guard<std::mutex> lock(mu_b);
+        release_b = true;
+    }
+    cv_b.notify_all();
+
+    ASSERT_EQ(a_done_future.wait_for(2s), std::future_status::ready);
+    EXPECT_TRUE(a_done_future.get());
+
+    a_ioc.run();
+    service_a->shutdown();
+    service_b->shutdown();
 }
 
 } // namespace

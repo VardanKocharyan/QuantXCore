@@ -40,6 +40,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -229,7 +230,10 @@ public:
                     cb(ec, std::move(eps));
                 });
         } catch (...) {
-            // If posting fails, releasing wg allows caller_ioc to exit cleanly.
+            // Do not invoke `cb` synchronously from a worker or shutdown thread.
+            // Releasing `wg` allows an idle direct caller's `io_context::run()` to exit cleanly;
+            // `HttpsSyncSession` keeps its armed DNS phase timer and remains bounded by
+            // `dns_timeout`.
         }
     }
 
@@ -245,6 +249,25 @@ private:
         work_guard_;
 };
 
+class DnsResolverService;
+
+namespace detail {
+
+using DnsWorkerSpawnFn = std::function<std::thread(std::function<void()>)>;
+
+struct DnsResolverTestOptions {
+    std::size_t worker_count{4};
+    std::size_t max_queue_size{64};
+    DnsResolveFn custom_resolve_fn{nullptr};
+    DnsWorkerSpawnFn worker_spawn_fn{nullptr};
+    std::chrono::milliseconds worker_spawn_retry_cooldown{std::chrono::milliseconds{1000}};
+};
+
+[[nodiscard]] inline std::unique_ptr<DnsResolverService> make_dns_resolver_service_for_test(
+    DnsResolverTestOptions options);
+
+} // namespace detail
+
 /// Bounded fixed-size worker pool for asynchronous DNS resolution.
 ///
 /// Guarantees:
@@ -254,6 +277,20 @@ private:
 ///   no detached threads and no unbounded thread growth.
 /// - Workers are lazily started on first non-numeric lookup and cleanly joined on destruction.
 ///
+/// Lifetime and ownership contract:
+/// - Callers must ensure this `DnsResolverService` outlives all concurrent `submit()` and
+///   `shutdown()` calls (external ownership; no internal shared-state reference counting).
+/// - External `shutdown()` calls serialize so no external caller returns before all worker
+///   threads have been joined.
+/// - Calling `shutdown()` from one of this service's own worker threads (worker-initiated
+///   shutdown) transitions the service to stopping and aborts queued jobs without joining
+///   workers, preventing self-join deadlocks. Because worker-initiated `shutdown()` does NOT
+///   join workers, an external thread must still perform `shutdown()` (or destroy the service
+///   on an external thread) to join all workers.
+/// - Destruction (`~DnsResolverService()`) must NEVER execute on one of this service's own
+///   worker threads; doing so skips worker joining and invokes `std::terminate()` when
+///   joinable `std::thread` handles are destroyed.
+///
 /// OS limitation:
 /// - Underlying POSIX `getaddrinfo()` is not interruptible mid-syscall without an external
 ///   async DNS library (e.g. c-ares). An abandoned in-flight OS lookup continues occupying its
@@ -262,6 +299,7 @@ class DnsResolverService {
 public:
     static constexpr std::size_t kDefaultWorkerCount = 4;
     static constexpr std::size_t kDefaultMaxQueueSize = 64;
+    static constexpr std::chrono::milliseconds kDefaultWorkerSpawnRetryCooldown{1000};
 
     explicit DnsResolverService(std::size_t worker_count = kDefaultWorkerCount,
                                 std::size_t max_queue_size = kDefaultMaxQueueSize,
@@ -303,14 +341,38 @@ public:
         return job;
     }
 
+    /// Transitions the service to stopping and aborts all queued (not yet running) jobs with
+    /// `operation_aborted`.
+    ///
+    /// - External callers serialize on `join_mu_` and do not return until all worker threads
+    ///   have been joined.
+    /// - If called from one of this service's own worker threads, only sets `stopping_ = true`
+    ///   and aborts queued jobs without joining; an external thread must still call `shutdown()`
+    ///   (or destroy the service on an external thread) to join all workers.
     void shutdown() noexcept {
+        if (current_worker_service() == this) {
+            std::deque<std::shared_ptr<DnsResolveJob>> aborted_jobs;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                stopping_ = true;
+                aborted_jobs.swap(queue_);
+            }
+            cv_.notify_all();
+            for (const auto& job : aborted_jobs) {
+                if (job) {
+                    job->complete(boost::asio::error::operation_aborted, {});
+                }
+            }
+            return;
+        }
+
+        // Lock hierarchy: `join_mu_` before `mu_`. External callers serialize here
+        // so no external caller returns before all workers have been joined.
+        std::lock_guard<std::mutex> join_lock(join_mu_);
         std::vector<std::thread> to_join;
         std::deque<std::shared_ptr<DnsResolveJob>> aborted_jobs;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (stopping_) {
-                return;
-            }
             stopping_ = true;
             aborted_jobs.swap(queue_);
             to_join.swap(workers_);
@@ -329,18 +391,77 @@ public:
     }
 
 private:
+    struct TestConstructorTag {};
+
+    DnsResolverService(TestConstructorTag, detail::DnsResolverTestOptions options)
+        : worker_count_(std::max<std::size_t>(1, options.worker_count)),
+          max_queue_size_(std::max<std::size_t>(1, options.max_queue_size)),
+          has_custom_resolver_(static_cast<bool>(options.custom_resolve_fn)),
+          resolve_fn_(options.custom_resolve_fn
+                          ? std::move(options.custom_resolve_fn)
+                          : DnsResolveFn(&detail::default_system_dns_resolve)),
+          worker_spawn_fn_(std::move(options.worker_spawn_fn)),
+          worker_spawn_retry_cooldown_(
+              std::max(std::chrono::milliseconds::zero(),
+                       options.worker_spawn_retry_cooldown)) {}
+
+    friend std::unique_ptr<DnsResolverService> detail::make_dns_resolver_service_for_test(
+        detail::DnsResolverTestOptions options);
+
+    static const DnsResolverService*& current_worker_service() noexcept {
+        thread_local const DnsResolverService* active = nullptr;
+        return active;
+    }
+
+    struct WorkerIdentityGuard {
+        const DnsResolverService* previous;
+
+        explicit WorkerIdentityGuard(const DnsResolverService* current) noexcept
+            : previous(current_worker_service()) {
+            current_worker_service() = current;
+        }
+
+        ~WorkerIdentityGuard() noexcept {
+            current_worker_service() = previous;
+        }
+
+        WorkerIdentityGuard(const WorkerIdentityGuard&) = delete;
+        WorkerIdentityGuard& operator=(const WorkerIdentityGuard&) = delete;
+    };
+
     void ensure_workers_started_locked() {
-        if (workers_started_) {
+        if (workers_.size() >= worker_count_) {
             return;
         }
-        workers_started_ = true;
-        workers_.reserve(worker_count_);
-        for (std::size_t i = 0; i < worker_count_; ++i) {
-            workers_.emplace_back([this] { worker_loop(); });
+
+        if (!workers_.empty() && last_worker_spawn_failure_.has_value()) {
+            const auto elapsed = std::chrono::steady_clock::now() - *last_worker_spawn_failure_;
+            if (elapsed < worker_spawn_retry_cooldown_) {
+                return;
+            }
         }
+
+        workers_.reserve(worker_count_);
+        while (workers_.size() < worker_count_) {
+            try {
+                if (worker_spawn_fn_) {
+                    workers_.push_back(worker_spawn_fn_([this] { worker_loop(); }));
+                } else {
+                    workers_.emplace_back([this] { worker_loop(); });
+                }
+            } catch (const std::system_error&) {
+                if (workers_.empty()) {
+                    throw;
+                }
+                last_worker_spawn_failure_ = std::chrono::steady_clock::now();
+                return;
+            }
+        }
+        last_worker_spawn_failure_.reset();
     }
 
     void worker_loop() {
+        WorkerIdentityGuard identity_guard(this);
         while (true) {
             std::shared_ptr<DnsResolveJob> job;
             {
@@ -372,14 +493,29 @@ private:
     std::size_t max_queue_size_;
     bool has_custom_resolver_{false};
     DnsResolveFn resolve_fn_;
+    detail::DnsWorkerSpawnFn worker_spawn_fn_;
+    std::chrono::steady_clock::duration worker_spawn_retry_cooldown_{
+        kDefaultWorkerSpawnRetryCooldown};
 
+    // Lock hierarchy: `join_mu_` before `mu_`. Workers and `submit()` never acquire `join_mu_`.
+    std::mutex join_mu_;
     std::mutex mu_;
     std::condition_variable cv_;
     bool stopping_{false};
-    bool workers_started_{false};
+    std::optional<std::chrono::steady_clock::time_point> last_worker_spawn_failure_;
     std::deque<std::shared_ptr<DnsResolveJob>> queue_;
     std::vector<std::thread> workers_;
 };
+
+namespace detail {
+
+[[nodiscard]] inline std::unique_ptr<DnsResolverService> make_dns_resolver_service_for_test(
+    DnsResolverTestOptions options) {
+    return std::unique_ptr<DnsResolverService>(
+        new DnsResolverService(DnsResolverService::TestConstructorTag{}, std::move(options)));
+}
+
+} // namespace detail
 
 /// Process-scoped fallback bounded DNS resolver service for direct `execute_https_request()`
 /// calls that do not supply a client-scoped `DnsResolverService`.
