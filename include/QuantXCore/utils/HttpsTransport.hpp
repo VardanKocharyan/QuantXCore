@@ -171,6 +171,9 @@ class DnsResolveJob;
 
 namespace detail {
 
+using DnsPostFn = std::function<void(boost::asio::io_context&, std::function<void()>)>;
+using DnsBeforeQueueInsertFn = std::function<void()>;
+
 struct DnsQueueState {
     std::mutex mu;
     std::condition_variable cv;
@@ -209,11 +212,12 @@ public:
         return abandoned_;
     }
 
-    /// Thread-safe: detaches caller_ioc, releases its work guard outside locks, and
-    /// eagerly unlinks this job from the pending queue if it has not yet been dequeued.
+    /// Thread-safe: detaches caller_ioc, eagerly unlinks this job from the pending queue if it
+    /// has not yet been dequeued, and then releases its work guard and callback strictly outside
+    /// all locks and after all accesses to `this` have finished.
     void abandon() noexcept {
-        CompletionFn cb;
         std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> wg;
+        CompletionFn cb;
         std::weak_ptr<detail::DnsQueueState> state_weak;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -227,8 +231,6 @@ public:
             }
             state_weak = queue_state_;
         }
-        wg.reset();
-        cb = nullptr;
 
         if (auto state = state_weak.lock()) {
             std::shared_ptr<DnsResolveJob> removed_job;
@@ -242,44 +244,103 @@ public:
                 }
             }
         }
+
+        cb = nullptr;
+        wg.reset();
     }
 
-    /// Invoked by a resolver worker thread upon completion.
+    /// Invoked by a resolver worker thread or shutdown path upon completion.
     /// Holds `mu_` across `boost::asio::post` so `caller_ioc_` cannot be destroyed
-    /// concurrently by `abandon()` while posting.
+    /// concurrently by `abandon()` while posting, while ensuring any fallback work-guard
+    /// release and callback destruction on post/allocation failure execute outside `mu_`.
     void complete(boost::system::error_code ec,
                   std::vector<boost::asio::ip::tcp::endpoint> endpoints) noexcept {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (abandoned_ || caller_ioc_ == nullptr || !on_complete_) {
-            return;
-        }
-        auto* const ioc = caller_ioc_;
-        auto cb = std::move(on_complete_);
-        auto wg = std::move(work_guard_);
-        caller_ioc_ = nullptr;
-        on_complete_ = nullptr;
-        work_guard_.reset();
-
+        std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>
+            fallback_wg;
+        CompletionFn fallback_cb;
+        std::shared_ptr<PostedCompletionState> posted;
         try {
-            boost::asio::post(
-                *ioc,
-                [cb = std::move(cb),
-                 wg = std::move(wg),
-                 ec,
-                 eps = std::move(endpoints)]() mutable {
-                    wg.reset();
-                    cb(ec, std::move(eps));
-                });
+            posted = std::make_shared<PostedCompletionState>();
         } catch (...) {
-            // Do not invoke `cb` synchronously from a worker or shutdown thread.
-            // Releasing `wg` allows an idle direct caller's `io_context::run()` to exit cleanly;
-            // `HttpsSyncSession` keeps its armed DNS phase timer and remains bounded by
-            // `dns_timeout`.
+            // Handled cleanly below via fallback_wg / fallback_cb outside mu_.
         }
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (abandoned_ || caller_ioc_ == nullptr) {
+                return;
+            }
+            auto* const ioc = caller_ioc_;
+            caller_ioc_ = nullptr;
+
+            if (!on_complete_) {
+                if (work_guard_.has_value()) {
+                    fallback_wg.emplace(std::move(*work_guard_));
+                    work_guard_.reset();
+                }
+                return;
+            }
+
+            if (!posted) {
+                fallback_cb = std::move(on_complete_);
+                on_complete_ = nullptr;
+                if (work_guard_.has_value()) {
+                    fallback_wg.emplace(std::move(*work_guard_));
+                    work_guard_.reset();
+                }
+                return;
+            }
+
+            posted->cb = std::move(on_complete_);
+            posted->ec = ec;
+            posted->endpoints = std::move(endpoints);
+            if (work_guard_.has_value()) {
+                posted->wg.emplace(std::move(*work_guard_));
+                work_guard_.reset();
+            }
+            on_complete_ = nullptr;
+
+            try {
+                auto task = [state = posted]() mutable {
+                    auto wg = std::move(state->wg);
+                    auto cb = std::move(state->cb);
+                    auto res_ec = state->ec;
+                    auto eps = std::move(state->endpoints);
+                    state.reset();
+                    wg.reset();
+                    if (cb) {
+                        cb(res_ec, std::move(eps));
+                    }
+                };
+                if (post_fn_) {
+                    post_fn_(*ioc, std::move(task));
+                } else {
+                    boost::asio::post(*ioc, std::move(task));
+                }
+            } catch (...) {
+                // Do not invoke `cb` synchronously from a worker or shutdown thread.
+                // `posted` retains ownership of `cb` and `wg` until after `mu_` is released
+                // below, so releasing `wg` allows an idle direct caller's `io_context::run()`
+                // to exit cleanly without destroying `cb` while holding `mu_`;
+                // `HttpsSyncSession` keeps its armed DNS phase timer and remains bounded by
+                // `dns_timeout`.
+            }
+        }
+
+        posted.reset();
+        fallback_cb = nullptr;
+        fallback_wg.reset();
     }
 
 private:
     friend class DnsResolverService;
+
+    struct PostedCompletionState {
+        std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> wg;
+        boost::system::error_code ec;
+        std::vector<boost::asio::ip::tcp::endpoint> endpoints;
+        CompletionFn cb;
+    };
 
     void attach_to_queue_locked(
         const std::shared_ptr<detail::DnsQueueState>& state,
@@ -294,6 +355,10 @@ private:
         queue_it_ = {};
     }
 
+    void set_post_fn_for_test_locked(detail::DnsPostFn post_fn) noexcept {
+        post_fn_ = std::move(post_fn);
+    }
+
     std::string host_;
     std::string port_;
 
@@ -304,8 +369,9 @@ private:
     std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>
         work_guard_;
 
-    // Set once in `attach_to_queue_locked()` before publication; never mutated thereafter.
+    // Set once before publication; never mutated thereafter.
     std::weak_ptr<detail::DnsQueueState> queue_state_;
+    detail::DnsPostFn post_fn_;
     // Protected exclusively by `state->mu`.
     bool queued_{false};
     std::list<std::shared_ptr<DnsResolveJob>>::iterator queue_it_{};
@@ -323,6 +389,8 @@ struct DnsResolverTestOptions {
     DnsResolveFn custom_resolve_fn{nullptr};
     DnsWorkerSpawnFn worker_spawn_fn{nullptr};
     std::chrono::milliseconds worker_spawn_retry_cooldown{std::chrono::milliseconds{1000}};
+    DnsPostFn post_fn{nullptr};
+    DnsBeforeQueueInsertFn before_queue_insert_fn{nullptr};
 };
 
 [[nodiscard]] inline std::unique_ptr<DnsResolverService> make_dns_resolver_service_for_test(
@@ -407,14 +475,27 @@ public:
                 ensure_workers_started_locked();
                 job = std::make_shared<DnsResolveJob>(
                     caller_ioc, std::move(host), std::move(port), std::move(on_complete));
+                if (post_fn_) {
+                    job->set_post_fn_for_test_locked(post_fn_);
+                }
+                if (before_queue_insert_fn_) {
+                    before_queue_insert_fn_();
+                }
                 state_->queue.push_back(job);
                 job->attach_to_queue_locked(state_, std::prev(state_->queue.end()));
             }
         }
         if (rejected_ec) {
-            boost::asio::post(
-                caller_ioc,
-                [cb = std::move(on_complete), ec = rejected_ec]() mutable { cb(ec, {}); });
+            if (on_complete) {
+                auto task = [cb = std::move(on_complete), ec = rejected_ec]() mutable {
+                    cb(ec, {});
+                };
+                if (post_fn_) {
+                    post_fn_(caller_ioc, std::move(task));
+                } else {
+                    boost::asio::post(caller_ioc, std::move(task));
+                }
+            }
             return nullptr;
         }
         state_->cv.notify_one();
@@ -473,6 +554,7 @@ public:
                 job->complete(boost::asio::error::operation_aborted, {});
             }
         }
+        aborted_jobs.clear();
         for (auto& w : to_join) {
             if (w.joinable()) {
                 w.join();
@@ -493,7 +575,9 @@ private:
           worker_spawn_fn_(std::move(options.worker_spawn_fn)),
           worker_spawn_retry_cooldown_(
               std::max(std::chrono::milliseconds::zero(),
-                       options.worker_spawn_retry_cooldown)) {}
+                       options.worker_spawn_retry_cooldown)),
+          post_fn_(std::move(options.post_fn)),
+          before_queue_insert_fn_(std::move(options.before_queue_insert_fn)) {}
 
     friend std::unique_ptr<DnsResolverService> detail::make_dns_resolver_service_for_test(
         detail::DnsResolverTestOptions options);
@@ -579,6 +663,7 @@ private:
             try {
                 ec = resolve_fn_(job->host(), job->port(), endpoints);
             } catch (...) {
+                endpoints.clear();
                 ec = boost::asio::error::fault;
             }
             job->complete(ec, std::move(endpoints));
@@ -592,6 +677,8 @@ private:
     detail::DnsWorkerSpawnFn worker_spawn_fn_;
     std::chrono::steady_clock::duration worker_spawn_retry_cooldown_{
         kDefaultWorkerSpawnRetryCooldown};
+    detail::DnsPostFn post_fn_;
+    detail::DnsBeforeQueueInsertFn before_queue_insert_fn_;
 
     // Lock hierarchy: `join_mu_` before `state_->mu`. Workers and `submit()` never acquire `join_mu_`.
     std::mutex join_mu_;

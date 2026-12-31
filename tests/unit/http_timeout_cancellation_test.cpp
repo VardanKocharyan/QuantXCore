@@ -4444,4 +4444,772 @@ TEST_F(HttpTimeoutCancellationFixture, TimeoutErrorTakesPrecedenceOverDnsOperati
     }
 }
 
+TEST(DnsResolverServiceOwnershipAndExceptionSafetyTest,
+     AbandonCallbackSelfDestructionDoesNotUseAfterFree) {
+    using QuantXCore::utils::DnsResolveJob;
+
+    // 1. Dequeued/running job where `cb` owns the sole remaining `shared_ptr<DnsResolveJob>`
+    //    while `state_weak` is still alive. The callback destructor releases the worker and waits
+    //    deterministically until the worker drops its `shared_ptr` before resetting `holder->job`,
+    //    ensuring `~DnsResolveJob()` runs inside `cb = nullptr` strictly after `abandon()` has
+    //    finished all accesses to `this`.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool release_worker = false;
+        std::promise<void> worker_entered;
+        auto worker_entered_future = worker_entered.get_future();
+
+        auto resolver = std::make_unique<DnsResolverService>(
+            /*worker_count=*/1,
+            /*max_queue_size=*/4,
+            [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+                worker_entered.set_value();
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait_for(lock, 10s, [&] { return release_worker; });
+                return boost::system::error_code(boost::asio::error::host_not_found);
+            });
+
+        struct SelfHolder {
+            std::shared_ptr<DnsResolveJob> job;
+            std::mutex* mu{nullptr};
+            std::condition_variable* cv{nullptr};
+            bool* release_worker{nullptr};
+            std::atomic<bool>* destroyed{nullptr};
+
+            ~SelfHolder() {
+                if (mu != nullptr) {
+                    {
+                        std::lock_guard<std::mutex> lock(*mu);
+                        *release_worker = true;
+                    }
+                    cv->notify_all();
+                    const auto deadline = std::chrono::steady_clock::now() + 2s;
+                    while (job.use_count() > 1 && std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::yield();
+                    }
+                }
+                job.reset();
+                if (destroyed != nullptr) {
+                    destroyed->store(true, std::memory_order_release);
+                }
+            }
+        };
+
+        std::atomic<bool> holder_destroyed{false};
+        auto holder = std::make_shared<SelfHolder>();
+        holder->mu = &mu;
+        holder->cv = &cv;
+        holder->release_worker = &release_worker;
+        holder->destroyed = &holder_destroyed;
+
+        asio::io_context ioc;
+        int cb_calls = 0;
+        auto job = resolver->submit(
+            ioc,
+            "self-destroy-running.invalid",
+            "443",
+            [holder, &cb_calls](boost::system::error_code, std::vector<tcp::endpoint>) {
+                ++cb_calls;
+            });
+        ASSERT_NE(job, nullptr);
+        ASSERT_EQ(worker_entered_future.wait_for(2s), std::future_status::ready);
+
+        std::weak_ptr<DnsResolveJob> weak_job = job;
+        holder->job = job;
+        DnsResolveJob* const raw_job = job.get();
+        job.reset();
+        holder.reset();
+
+        raw_job->abandon();
+
+        EXPECT_TRUE(holder_destroyed.load(std::memory_order_acquire));
+        EXPECT_TRUE(weak_job.expired());
+        ioc.run();
+        EXPECT_EQ(cb_calls, 0);
+    }
+
+    // 2. Queued job where `cb` also owns a `shared_ptr<DnsResolveJob>`: `abandon()` unlinks the
+    //    queue entry first and then destroys `cb` outside all locks.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool release_blocker = false;
+        std::promise<void> blocker_entered;
+        auto blocker_entered_future = blocker_entered.get_future();
+
+        auto resolver = std::make_unique<DnsResolverService>(
+            /*worker_count=*/1,
+            /*max_queue_size=*/4,
+            [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+                blocker_entered.set_value();
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait_for(lock, 10s, [&] { return release_blocker; });
+                return boost::system::error_code(boost::asio::error::host_not_found);
+            });
+
+        asio::io_context blocker_ioc;
+        auto blocker_job = resolver->submit(
+            blocker_ioc,
+            "blocker.invalid",
+            "443",
+            [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+        ASSERT_NE(blocker_job, nullptr);
+        ASSERT_EQ(blocker_entered_future.wait_for(2s), std::future_status::ready);
+
+        struct QueuedHolder {
+            std::shared_ptr<DnsResolveJob> job;
+            std::atomic<bool>* destroyed{nullptr};
+            ~QueuedHolder() {
+                job.reset();
+                if (destroyed != nullptr) {
+                    destroyed->store(true, std::memory_order_release);
+                }
+            }
+        };
+
+        std::atomic<bool> queued_holder_destroyed{false};
+        auto holder = std::make_shared<QueuedHolder>();
+        holder->destroyed = &queued_holder_destroyed;
+
+        asio::io_context queued_ioc;
+        auto queued_job = resolver->submit(
+            queued_ioc,
+            "self-destroy-queued.invalid",
+            "443",
+            [holder](boost::system::error_code, std::vector<tcp::endpoint>) {});
+        ASSERT_NE(queued_job, nullptr);
+
+        std::weak_ptr<DnsResolveJob> weak_queued = queued_job;
+        holder->job = queued_job;
+        DnsResolveJob* const raw_queued = queued_job.get();
+        queued_job.reset();
+        holder.reset();
+
+        raw_queued->abandon();
+
+        EXPECT_TRUE(queued_holder_destroyed.load(std::memory_order_acquire));
+        EXPECT_TRUE(weak_queued.expired());
+        queued_ioc.run();
+
+        blocker_job->abandon();
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            release_blocker = true;
+        }
+        cv.notify_all();
+        blocker_ioc.run();
+    }
+}
+
+TEST(DnsResolverServiceOwnershipAndExceptionSafetyTest,
+     AbandonCrossThreadWorkGuardReleaseDoesNotUseAfterFree) {
+    using QuantXCore::utils::DnsResolveJob;
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_blocker = false;
+    std::promise<void> blocker_entered;
+    auto blocker_entered_future = blocker_entered.get_future();
+
+    auto resolver = std::make_unique<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            blocker_entered.set_value();
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, 10s, [&] { return release_blocker; });
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    asio::io_context blocker_ioc;
+    auto blocker_job = resolver->submit(
+        blocker_ioc,
+        "blocker.invalid",
+        "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(blocker_job, nullptr);
+    ASSERT_EQ(blocker_entered_future.wait_for(2s), std::future_status::ready);
+
+    constexpr int kIterations = 64;
+    for (int i = 0; i < kIterations; ++i) {
+        asio::io_context caller_ioc;
+        auto target_job = resolver->submit(
+            caller_ioc,
+            "cross-thread-wg-" + std::to_string(i) + ".invalid",
+            "443",
+            [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+        ASSERT_NE(target_job, nullptr);
+        ASSERT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 1U);
+
+        DnsResolveJob* const raw_job = target_job.get();
+        std::weak_ptr<DnsResolveJob> weak_job = target_job;
+
+        std::promise<void> thread_a_running;
+        auto thread_a_running_future = thread_a_running.get_future();
+
+        // Thread A owns the only external shared_ptr<DnsResolveJob> and destroys it immediately
+        // upon caller_ioc.run() exiting when abandon() releases the work guard.
+        std::thread thread_a([&, job = std::move(target_job)]() mutable {
+            asio::post(caller_ioc, [&] { thread_a_running.set_value(); });
+            caller_ioc.run();
+            job.reset();
+        });
+
+        ASSERT_EQ(thread_a_running_future.wait_for(2s), std::future_status::ready);
+        raw_job->abandon();
+        thread_a.join();
+
+        EXPECT_TRUE(weak_job.expired());
+        EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+    }
+
+    blocker_job->abandon();
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        release_blocker = true;
+    }
+    cv.notify_all();
+    blocker_ioc.run();
+}
+
+TEST(DnsResolverServiceOwnershipAndExceptionSafetyTest,
+     CompletePostFailureReleasesWorkGuardAndDestroysCallbackOutsideLock) {
+    using QuantXCore::utils::DnsResolveJob;
+    using QuantXCore::utils::detail::DnsResolverTestOptions;
+    using QuantXCore::utils::detail::make_dns_resolver_service_for_test;
+
+    std::promise<void> allow_resolve;
+    auto allow_resolve_future = allow_resolve.get_future();
+    std::atomic<int> post_attempts{0};
+
+    DnsResolverTestOptions opts;
+    opts.worker_count = 1;
+    opts.max_queue_size = 4;
+    opts.custom_resolve_fn = [&](const std::string&,
+                                 const std::string&,
+                                 std::vector<tcp::endpoint>& out) {
+        allow_resolve_future.wait_for(2s);
+        out.push_back(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 443));
+        return boost::system::error_code{};
+    };
+    // By-value std::function<void()> destroys its copy during stack unwind while mu_ is locked.
+    opts.post_fn = [&](asio::io_context&, std::function<void()> fn) {
+        post_attempts.fetch_add(1, std::memory_order_acq_rel);
+        (void)fn;
+        throw std::bad_alloc();
+    };
+
+    auto resolver = make_dns_resolver_service_for_test(std::move(opts));
+
+    struct CallbackDtorProbe {
+        std::weak_ptr<DnsResolveJob> weak_job;
+        std::atomic<bool>* dtor_ran{nullptr};
+        std::atomic<bool>* observed_abandoned{nullptr};
+
+        ~CallbackDtorProbe() {
+            if (auto j = weak_job.lock()) {
+                // Re-acquiring mu_ via abandon() and is_abandoned() proves callback destruction
+                // occurs strictly outside mu_ (otherwise this would self-deadlock).
+                j->abandon();
+                if (observed_abandoned != nullptr) {
+                    observed_abandoned->store(j->is_abandoned(), std::memory_order_release);
+                }
+            }
+            if (dtor_ran != nullptr) {
+                dtor_ran->store(true, std::memory_order_release);
+            }
+        }
+    };
+
+    std::atomic<bool> dtor_ran{false};
+    std::atomic<bool> observed_abandoned{false};
+    auto probe = std::make_shared<CallbackDtorProbe>();
+    probe->dtor_ran = &dtor_ran;
+    probe->observed_abandoned = &observed_abandoned;
+
+    asio::io_context caller_ioc;
+    std::atomic<int> cb_invocations{0};
+    auto job = resolver->submit(
+        caller_ioc,
+        "post-failure.invalid",
+        "443",
+        [probe, &cb_invocations](boost::system::error_code, std::vector<tcp::endpoint>) {
+            cb_invocations.fetch_add(1, std::memory_order_acq_rel);
+        });
+    ASSERT_NE(job, nullptr);
+
+    probe->weak_job = job;
+    probe.reset();
+    allow_resolve.set_value();
+
+    // Work guard must be released only after `~cb()` finishes outside `mu_`, so when
+    // caller_ioc.run() exits, callback destruction has already happened-before return.
+    caller_ioc.run();
+    EXPECT_TRUE(dtor_ran.load(std::memory_order_acquire));
+
+    EXPECT_EQ(post_attempts.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(cb_invocations.load(std::memory_order_acquire), 0);
+    EXPECT_TRUE(observed_abandoned.load(std::memory_order_acquire));
+}
+
+TEST_F(HttpTimeoutCancellationFixture, HttpsTransportCompletePostFailureRemainsBoundedByDnsTimeout) {
+    using QuantXCore::utils::detail::DnsResolverTestOptions;
+    using QuantXCore::utils::detail::make_dns_resolver_service_for_test;
+
+    std::atomic<int> post_attempts{0};
+    DnsResolverTestOptions opts;
+    opts.worker_count = 1;
+    opts.max_queue_size = 4;
+    opts.custom_resolve_fn = [](const std::string&,
+                                const std::string&,
+                                std::vector<tcp::endpoint>& out) {
+        out.push_back(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 443));
+        return boost::system::error_code{};
+    };
+    opts.post_fn = [&](asio::io_context&, std::function<void()> fn) {
+        post_attempts.fetch_add(1, std::memory_order_acq_rel);
+        (void)fn;
+        throw std::bad_alloc();
+    };
+
+    std::shared_ptr<DnsResolverService> resolver =
+        make_dns_resolver_service_for_test(std::move(opts));
+
+    auto ssl_ctx = QuantXCore::utils::make_client_tls_context(
+        QuantXCore::utils::TlsClientOptions{ca_path_, false});
+
+    HttpsRequest req;
+    req.connect_host = "post-failure-timeout.invalid";
+    req.connect_port = "443";
+    req.tls_host = "testnet.binance.vision";
+    req.host_header = "testnet.binance.vision";
+    req.target = "/api/v3/depth?symbol=BTCUSDT&limit=5";
+    req.timeouts.dns_timeout = 80ms;
+    req.test_hooks.custom_dns_resolver = resolver;
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = QuantXCore::utils::execute_https_request(ssl_ctx, req);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    const auto* err = std::get_if<HttpsError>(&result);
+    ASSERT_NE(err, nullptr);
+    EXPECT_EQ(err->code, HttpsErrorCode::TimeoutError);
+    EXPECT_EQ(err->phase, HttpRequestPhase::DnsResolve);
+    EXPECT_LT(elapsed, 1500ms);
+    EXPECT_GE(post_attempts.load(std::memory_order_acquire), 1);
+}
+
+TEST(DnsResolverServiceOwnershipAndExceptionSafetyTest,
+     SubmitQueueInsertBadAllocLeavesNoLeakedJobWorkGuardOrLockedCallbackDestruction) {
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+    using QuantXCore::utils::detail::DnsResolverTestOptions;
+    using QuantXCore::utils::detail::make_dns_resolver_service_for_test;
+
+    std::atomic<bool> fail_once{true};
+    DnsResolverTestOptions opts;
+    opts.worker_count = 1;
+    opts.max_queue_size = 4;
+    opts.custom_resolve_fn = [](const std::string&,
+                                const std::string&,
+                                std::vector<tcp::endpoint>& out) {
+        out.push_back(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 443));
+        return boost::system::error_code{};
+    };
+    opts.before_queue_insert_fn = [&] {
+        if (fail_once.exchange(false, std::memory_order_acq_rel)) {
+            throw std::bad_alloc();
+        }
+    };
+
+    auto resolver = make_dns_resolver_service_for_test(std::move(opts));
+
+    struct QueueInsertDtorProbe {
+        const DnsResolverService* resolver{nullptr};
+        std::atomic<bool>* dtor_ran{nullptr};
+        std::atomic<std::size_t>* observed_queue_size{nullptr};
+
+        ~QueueInsertDtorProbe() {
+            if (resolver != nullptr && observed_queue_size != nullptr) {
+                // Acquiring state_->mu inside callback destruction proves `job` is destroyed
+                // strictly outside `state_->mu` on exception unwind.
+                observed_queue_size->store(
+                    dns_resolver_pending_queue_size_for_test(*resolver),
+                    std::memory_order_release);
+            }
+            if (dtor_ran != nullptr) {
+                dtor_ran->store(true, std::memory_order_release);
+            }
+        }
+    };
+
+    std::atomic<bool> dtor_ran{false};
+    std::atomic<std::size_t> observed_queue_size{999U};
+    auto probe = std::make_shared<QueueInsertDtorProbe>();
+    probe->resolver = resolver.get();
+    probe->dtor_ran = &dtor_ran;
+    probe->observed_queue_size = &observed_queue_size;
+
+    asio::io_context failed_ioc;
+    EXPECT_THROW(
+        (void)resolver->submit(
+            failed_ioc,
+            "insert-bad-alloc.invalid",
+            "443",
+            [probe = std::move(probe)](boost::system::error_code, std::vector<tcp::endpoint>) {}),
+        std::bad_alloc);
+
+    EXPECT_TRUE(dtor_ran.load(std::memory_order_acquire));
+    EXPECT_EQ(observed_queue_size.load(std::memory_order_acquire), 0U);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+
+    // No work guard leaked on failed_ioc; run() must exit immediately.
+    EXPECT_EQ(failed_ioc.run(), 0U);
+
+    // Subsequent submit() must succeed cleanly.
+    asio::io_context ok_ioc;
+    bool ok_called = false;
+    boost::system::error_code ok_ec;
+    std::vector<tcp::endpoint> ok_eps;
+    auto ok_job = resolver->submit(
+        ok_ioc,
+        "after-bad-alloc.invalid",
+        "443",
+        [&](boost::system::error_code ec, std::vector<tcp::endpoint> eps) {
+            ok_called = true;
+            ok_ec = ec;
+            ok_eps = std::move(eps);
+        });
+    ASSERT_NE(ok_job, nullptr);
+    ok_ioc.run();
+    EXPECT_TRUE(ok_called);
+    EXPECT_FALSE(ok_ec);
+    EXPECT_EQ(ok_eps.size(), 1U);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+}
+
+TEST(DnsResolverServiceOwnershipAndExceptionSafetyTest,
+     SubmitRejectionPostFailurePropagatesCleanlyWithoutLeakingState) {
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+    using QuantXCore::utils::detail::DnsResolverTestOptions;
+    using QuantXCore::utils::detail::make_dns_resolver_service_for_test;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_blocker = false;
+    std::promise<void> blocker_entered;
+    auto blocker_entered_future = blocker_entered.get_future();
+    std::atomic<bool> fail_post{false};
+
+    DnsResolverTestOptions opts;
+    opts.worker_count = 1;
+    opts.max_queue_size = 1;
+    opts.custom_resolve_fn = [&](const std::string& host,
+                                 const std::string&,
+                                 std::vector<tcp::endpoint>& out) {
+        if (host == "blocker.invalid") {
+            blocker_entered.set_value();
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, 10s, [&] { return release_blocker; });
+        }
+        out.push_back(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 443));
+        return boost::system::error_code{};
+    };
+    opts.post_fn = [&](asio::io_context& ioc, std::function<void()> fn) {
+        if (fail_post.load(std::memory_order_acquire)) {
+            throw std::bad_alloc();
+        }
+        asio::post(ioc, std::move(fn));
+    };
+
+    auto resolver = make_dns_resolver_service_for_test(std::move(opts));
+
+    asio::io_context blocker_ioc;
+    auto blocker_job = resolver->submit(
+        blocker_ioc,
+        "blocker.invalid",
+        "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(blocker_job, nullptr);
+    ASSERT_EQ(blocker_entered_future.wait_for(2s), std::future_status::ready);
+
+    asio::io_context queued_ioc;
+    bool queued_called = false;
+    auto queued_job = resolver->submit(
+        queued_ioc,
+        "queued.invalid",
+        "443",
+        [&](boost::system::error_code, std::vector<tcp::endpoint>) { queued_called = true; });
+    ASSERT_NE(queued_job, nullptr);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 1U);
+
+    // 1. Queue-full rejection with throwing post_fn must propagate std::bad_alloc cleanly.
+    fail_post.store(true, std::memory_order_release);
+    asio::io_context full_rejected_ioc;
+    EXPECT_THROW(
+        (void)resolver->submit(
+            full_rejected_ioc,
+            "overflow.invalid",
+            "443",
+            [](boost::system::error_code, std::vector<tcp::endpoint>) {}),
+        std::bad_alloc);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 1U);
+    EXPECT_EQ(full_rejected_ioc.run(), 0U);
+
+    // Service remains consistent and drains normally once post_fn stops failing.
+    fail_post.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        release_blocker = true;
+    }
+    cv.notify_all();
+    blocker_ioc.run();
+    queued_ioc.run();
+    EXPECT_TRUE(queued_called);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+
+    // 2. Stopping rejection with throwing post_fn must propagate std::bad_alloc cleanly.
+    resolver->shutdown();
+    fail_post.store(true, std::memory_order_release);
+    asio::io_context stopped_rejected_ioc;
+    EXPECT_THROW(
+        (void)resolver->submit(
+            stopped_rejected_ioc,
+            "stopped.invalid",
+            "443",
+            [](boost::system::error_code, std::vector<tcp::endpoint>) {}),
+        std::bad_alloc);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+    EXPECT_EQ(stopped_rejected_ioc.run(), 0U);
+}
+
+TEST(DnsResolverServiceOwnershipAndExceptionSafetyTest,
+     NullCompletionCallbackDoesNotLeakWorkGuardOrThrowBadFunctionCall) {
+    using QuantXCore::utils::DnsResolveJob;
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+    using QuantXCore::utils::detail::DnsResolverTestOptions;
+    using QuantXCore::utils::detail::make_dns_resolver_service_for_test;
+
+    // 1. Direct DnsResolveJob::complete() with empty callback.
+    {
+        asio::io_context direct_ioc;
+        auto direct_job =
+            std::make_shared<DnsResolveJob>(direct_ioc, "direct.invalid", "443", nullptr);
+        direct_job->complete({}, {});
+        EXPECT_EQ(direct_ioc.run(), 0U);
+    }
+
+    std::atomic<int> post_fn_calls{0};
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_blocker = false;
+    std::promise<void> blocker_entered;
+    auto blocker_entered_future = blocker_entered.get_future();
+
+    DnsResolverTestOptions opts;
+    opts.worker_count = 1;
+    opts.max_queue_size = 1;
+    opts.custom_resolve_fn = [&](const std::string& host,
+                                 const std::string&,
+                                 std::vector<tcp::endpoint>& out) {
+        if (host == "blocker.invalid") {
+            blocker_entered.set_value();
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, 10s, [&] { return release_blocker; });
+        }
+        out.push_back(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 443));
+        return boost::system::error_code{};
+    };
+    opts.post_fn = [&](asio::io_context& ioc, std::function<void()> fn) {
+        post_fn_calls.fetch_add(1, std::memory_order_acq_rel);
+        asio::post(ioc, std::move(fn));
+    };
+
+    auto resolver = make_dns_resolver_service_for_test(std::move(opts));
+
+    // 2. Accepted job normal completion with null callback.
+    {
+        asio::io_context normal_ioc;
+        auto normal_job = resolver->submit(normal_ioc, "normal.invalid", "443", nullptr);
+        ASSERT_NE(normal_job, nullptr);
+        EXPECT_EQ(normal_ioc.run(), 0U);
+    }
+
+    // 3. Queue-full rejection and shutdown() abort with null callbacks.
+    asio::io_context blocker_ioc;
+    auto blocker_job = resolver->submit(blocker_ioc, "blocker.invalid", "443", nullptr);
+    ASSERT_NE(blocker_job, nullptr);
+    ASSERT_EQ(blocker_entered_future.wait_for(2s), std::future_status::ready);
+
+    asio::io_context queued_ioc;
+    auto queued_job = resolver->submit(queued_ioc, "queued-abort.invalid", "443", nullptr);
+    ASSERT_NE(queued_job, nullptr);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 1U);
+
+    asio::io_context full_ioc;
+    auto full_job = resolver->submit(full_ioc, "overflow.invalid", "443", nullptr);
+    EXPECT_EQ(full_job, nullptr);
+    EXPECT_EQ(full_ioc.run(), 0U);
+
+    std::thread shutdown_thread([&] { resolver->shutdown(); });
+    ASSERT_TRUE(wait_for_condition(
+        [&] { return dns_resolver_pending_queue_size_for_test(*resolver) == 0U; }));
+    EXPECT_EQ(queued_ioc.run(), 0U);
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        release_blocker = true;
+    }
+    cv.notify_all();
+    shutdown_thread.join();
+    EXPECT_EQ(blocker_ioc.run(), 0U);
+
+    // 4. Stopping rejection with null callback.
+    asio::io_context stopped_ioc;
+    auto stopped_job = resolver->submit(stopped_ioc, "stopped.invalid", "443", nullptr);
+    EXPECT_EQ(stopped_job, nullptr);
+    EXPECT_EQ(stopped_ioc.run(), 0U);
+
+    EXPECT_EQ(post_fn_calls.load(std::memory_order_acquire), 0);
+}
+
+TEST(DnsResolverServiceOwnershipAndExceptionSafetyTest,
+     ThrowingResolveFnClearsPartialEndpointsBeforeComplete) {
+    auto resolver = std::make_unique<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [](const std::string&, const std::string&, std::vector<tcp::endpoint>& out)
+            -> boost::system::error_code {
+            out.push_back(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 443));
+            throw std::runtime_error("simulated resolver failure");
+        });
+
+    asio::io_context ioc;
+    int cb_count = 0;
+    boost::system::error_code observed_ec;
+    std::vector<tcp::endpoint> observed_endpoints;
+    auto job = resolver->submit(
+        ioc,
+        "throwing-resolver.invalid",
+        "443",
+        [&](boost::system::error_code ec, std::vector<tcp::endpoint> endpoints) {
+            ++cb_count;
+            observed_ec = ec;
+            observed_endpoints = std::move(endpoints);
+        });
+    ASSERT_NE(job, nullptr);
+
+    ioc.run();
+    EXPECT_EQ(cb_count, 1);
+    EXPECT_EQ(observed_ec, boost::asio::error::fault);
+    EXPECT_TRUE(observed_endpoints.empty());
+}
+
+TEST(DnsResolverServiceOwnershipAndExceptionSafetyTest,
+     DuplicateCompleteAndConcurrentAbandonShutdownExactlyOnce) {
+    using QuantXCore::utils::DnsResolveJob;
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+
+    // 1. Direct duplicate complete() calls (sequential and concurrent) invoke callback once.
+    {
+        asio::io_context ioc;
+        std::atomic<int> cb_count{0};
+        auto job = std::make_shared<DnsResolveJob>(
+            ioc,
+            "dup-complete.invalid",
+            "443",
+            [&](boost::system::error_code, std::vector<tcp::endpoint>) {
+                cb_count.fetch_add(1, std::memory_order_acq_rel);
+            });
+
+        std::thread t1([&] {
+            job->complete({}, {tcp::endpoint(asio::ip::make_address("127.0.0.1"), 443)});
+        });
+        std::thread t2([&] {
+            job->complete(boost::asio::error::operation_aborted, {});
+        });
+        t1.join();
+        t2.join();
+        job->complete(boost::asio::error::fault, {});
+
+        ioc.run();
+        EXPECT_EQ(cb_count.load(std::memory_order_acquire), 1);
+    }
+
+    // 2. Concurrent abandon(), direct complete(), worker-initiated shutdown(), and external
+    //    shutdown() guarantee at-most-once callback invocation and clean teardown.
+    constexpr int kRounds = 16;
+    constexpr int kJobsPerRound = 12;
+    for (int round = 0; round < kRounds; ++round) {
+        DnsResolverService* raw_resolver = nullptr;
+        std::atomic<bool> worker_shutdown_triggered{false};
+
+        auto resolver = std::make_unique<DnsResolverService>(
+            /*worker_count=*/2,
+            /*max_queue_size=*/kJobsPerRound,
+            [&](const std::string& host,
+                const std::string&,
+                std::vector<tcp::endpoint>& out) {
+                if (host == "trigger-shutdown.invalid" &&
+                    !worker_shutdown_triggered.exchange(true, std::memory_order_acq_rel)) {
+                    raw_resolver->shutdown();
+                }
+                out.push_back(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 443));
+                return boost::system::error_code{};
+            });
+        raw_resolver = resolver.get();
+
+        std::vector<std::unique_ptr<asio::io_context>> iocs;
+        std::vector<std::atomic<int>> cb_counts(kJobsPerRound);
+        std::vector<std::shared_ptr<DnsResolveJob>> jobs;
+        iocs.reserve(kJobsPerRound);
+        jobs.reserve(kJobsPerRound);
+
+        for (int j = 0; j < kJobsPerRound; ++j) {
+            cb_counts[static_cast<std::size_t>(j)].store(0, std::memory_order_relaxed);
+            iocs.push_back(std::make_unique<asio::io_context>());
+            const std::string host =
+                (j == 0) ? "trigger-shutdown.invalid"
+                         : ("concurrent-" + std::to_string(j) + ".invalid");
+            auto job = resolver->submit(
+                *iocs.back(),
+                host,
+                "443",
+                [&count = cb_counts[static_cast<std::size_t>(j)]](
+                    boost::system::error_code, std::vector<tcp::endpoint>) {
+                    count.fetch_add(1, std::memory_order_acq_rel);
+                });
+            jobs.push_back(std::move(job));
+        }
+
+        std::thread abandon_thread([&] {
+            for (int j = 0; j < kJobsPerRound; ++j) {
+                if (j % 2 == 0 && jobs[static_cast<std::size_t>(j)]) {
+                    jobs[static_cast<std::size_t>(j)]->abandon();
+                }
+            }
+        });
+        std::thread complete_thread([&] {
+            for (int j = 0; j < kJobsPerRound; ++j) {
+                if (j % 3 == 0 && jobs[static_cast<std::size_t>(j)]) {
+                    jobs[static_cast<std::size_t>(j)]->complete(
+                        boost::asio::error::operation_aborted, {});
+                }
+            }
+        });
+        std::thread shutdown_thread([&] { resolver->shutdown(); });
+
+        abandon_thread.join();
+        complete_thread.join();
+        shutdown_thread.join();
+
+        for (int j = 0; j < kJobsPerRound; ++j) {
+            iocs[static_cast<std::size_t>(j)]->run();
+            EXPECT_LE(cb_counts[static_cast<std::size_t>(j)].load(std::memory_order_acquire), 1);
+        }
+        EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+    }
+}
+
 } // namespace
