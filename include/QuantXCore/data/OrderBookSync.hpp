@@ -67,6 +67,10 @@ enum class SyncResult {
  * - `SyncState::Buffering` (initial state and post-`reset()`):
  *   - Target `OrderBook` is empty, `last_applied_update_id() == 0`,
  *     `recovery_reason() == RecoveryReason::None`.
+ *   - Buffered events have strictly increasing `final_update_id` values.
+ *   - Structurally valid matching-symbol stale/duplicate/non-monotonic events
+ *     (`final_update_id <= buffer_.back().final_update_id`) return
+ *     `SyncResult::IgnoredStale` without consuming buffer capacity.
  *   - Up to `kMaxBufferSize` matching-symbol depth events are buffered; exceeding capacity
  *     latches `RecoveryRequired(RecoveryReason::BufferOverflow)`.
  * - `SyncState::InSync` (entered only when `apply_snapshot()` succeeds from `Buffering`):
