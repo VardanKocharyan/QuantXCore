@@ -539,7 +539,11 @@ public:
                std::move(override_opts)) {}
 
     ~Impl() {
-        cancellation_registry_.cancel_all();
+        shutdown();
+    }
+
+    void shutdown() noexcept {
+        cancellation_registry_.shutdown_and_drain();
     }
 
     DepthSnapshotResult fetch_order_book_snapshot(const std::string& symbol,
@@ -772,9 +776,11 @@ private:
     QuantXCore::utils::HttpTimeoutConfig timeouts_;
     QuantXCore::utils::HttpRetryPolicy retry_policy_;
     QuantXCore::utils::HttpsTransportTestHooks test_hooks_;
-    QuantXCore::utils::HttpCancellationRegistry cancellation_registry_;
-    QuantXCore::utils::DnsResolverService dns_resolver_;
     ssl::context ctx_;
+    QuantXCore::utils::DnsResolverService dns_resolver_;
+    // Declared last so it is destroyed first, cancelling and draining all in-flight
+    // operations before dns_resolver_ and ctx_ are torn down.
+    QuantXCore::utils::HttpCancellationRegistry cancellation_registry_;
 };
 
 BinanceRestClient::BinanceRestClient(QuantXCore::config::TradingConfig config,
@@ -793,7 +799,11 @@ BinanceRestClient::BinanceRestClient(std::string host,
 BinanceRestClient::BinanceRestClient(TestConstructorTag, std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 
-BinanceRestClient::~BinanceRestClient() = default;
+BinanceRestClient::~BinanceRestClient() {
+    if (impl_) {
+        impl_->shutdown();
+    }
+}
 
 DepthSnapshotResult BinanceRestClient::fetch_order_book_snapshot(
     const std::string& symbol, int limit, std::stop_token stop_token) {

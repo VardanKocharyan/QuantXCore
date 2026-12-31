@@ -1976,14 +1976,14 @@ TEST_F(HttpTimeoutCancellationFixture,
     rest_thread.join();
     oms_thread.join();
 
-    // Both queued requests must have completed promptly with NetworkError (operation_aborted)
+    // Both queued requests must have completed promptly with CancelledError (operation_aborted)
     // WITHOUT waiting for their 5000ms dns_timeout and while the worker is still blocked.
     ASSERT_TRUE(rest_code.has_value());
-    EXPECT_EQ(*rest_code, RestErrorCode::NetworkError);
+    EXPECT_EQ(*rest_code, RestErrorCode::CancelledError);
     EXPECT_LT(rest_elapsed, 1000ms);
 
     ASSERT_TRUE(oms_code.has_value());
-    EXPECT_EQ(*oms_code, OmsErrorCode::NetworkError);
+    EXPECT_EQ(*oms_code, OmsErrorCode::CancelledError);
     EXPECT_LT(oms_elapsed, 1000ms);
 
     in_flight_job->abandon();
@@ -3167,6 +3167,539 @@ TEST(DnsResolverServiceLifecycleTest,
     a_ioc.run();
     service_a->shutdown();
     service_b->shutdown();
+}
+
+// ============================================================================
+// MD-07.6 Task 4.2: HTTP Client In-flight Lifetime & HttpCancellationRegistry
+// ============================================================================
+
+TEST(HttpCancellationRegistryLifecycleTest, NoexceptAndNonCopyableContractsArePreserved) {
+    using QuantXCore::utils::HttpCancellationRegistry;
+    static_assert(noexcept(std::declval<HttpCancellationRegistry&>().cancel_all()),
+                  "HttpCancellationRegistry::cancel_all() must remain noexcept");
+    static_assert(noexcept(std::declval<HttpCancellationRegistry&>().shutdown_and_drain()),
+                  "HttpCancellationRegistry::shutdown_and_drain() must remain noexcept");
+    static_assert(std::is_nothrow_destructible_v<HttpCancellationRegistry>,
+                  "~HttpCancellationRegistry() must remain noexcept");
+    static_assert(!std::is_copy_constructible_v<HttpCancellationRegistry>,
+                  "HttpCancellationRegistry must be non-copy-constructible");
+    static_assert(!std::is_copy_assignable_v<HttpCancellationRegistry>,
+                  "HttpCancellationRegistry must be non-copy-assignable");
+    static_assert(!std::is_move_constructible_v<HttpCancellationRegistry>,
+                  "HttpCancellationRegistry must be non-move-constructible");
+    static_assert(!std::is_move_assignable_v<HttpCancellationRegistry>,
+                  "HttpCancellationRegistry must be non-move-assignable");
+    static_assert(noexcept(std::declval<BinanceRestClient&>().cancel_all()),
+                  "BinanceRestClient::cancel_all() must remain noexcept");
+    static_assert(noexcept(std::declval<BinanceOmsClient&>().cancel_all()),
+                  "BinanceOmsClient::cancel_all() must remain noexcept");
+}
+
+TEST(HttpCancellationRegistryLifecycleTest,
+     ShutdownAndDrainWaitsForActiveRegistrationsAndRejectsPostCloseRegistrations) {
+    using QuantXCore::utils::HttpCancellationRegistry;
+    using QuantXCore::utils::detail::OperationCancelState;
+
+    HttpCancellationRegistry registry;
+
+    auto state1 = std::make_shared<OperationCancelState>();
+    auto state2 = std::make_shared<OperationCancelState>();
+    auto reg1 = std::make_optional<HttpCancellationRegistry::Registration>(&registry, state1);
+    auto reg2 = std::make_optional<HttpCancellationRegistry::Registration>(&registry, state2);
+
+    std::promise<void> drain_done;
+    auto drain_done_future = drain_done.get_future();
+
+    std::thread drain_thread([&] {
+        registry.shutdown_and_drain();
+        drain_done.set_value();
+    });
+
+    // Both active states must be signalled promptly by shutdown_and_drain().
+    EXPECT_FALSE(state1->wait_for(2000ms));
+    EXPECT_TRUE(state1->is_cancelled());
+    EXPECT_FALSE(state2->wait_for(2000ms));
+    EXPECT_TRUE(state2->is_cancelled());
+
+    // shutdown_and_drain() must remain blocked while registrations are still alive.
+    EXPECT_EQ(drain_done_future.wait_for(50ms), std::future_status::timeout);
+
+    // Releasing only one registration must still keep shutdown_and_drain() blocked.
+    reg1.reset();
+    EXPECT_EQ(drain_done_future.wait_for(50ms), std::future_status::timeout);
+
+    // Post-close registration while draining must immediately mark state cancelled
+    // and skip remove() on destruction without blocking.
+    {
+        auto late_state = std::make_shared<OperationCancelState>();
+        HttpCancellationRegistry::Registration late_reg(&registry, late_state);
+        EXPECT_TRUE(late_state->is_cancelled());
+    }
+
+    // Releasing the final active registration unblocks shutdown_and_drain().
+    reg2.reset();
+    ASSERT_EQ(drain_done_future.wait_for(2000ms), std::future_status::ready);
+    drain_thread.join();
+
+    // Post-close registration after shutdown_and_drain() completes must immediately cancel.
+    {
+        auto post_state = std::make_shared<OperationCancelState>();
+        HttpCancellationRegistry::Registration post_reg(&registry, post_state);
+        EXPECT_TRUE(post_state->is_cancelled());
+    }
+
+    // Idempotent second shutdown_and_drain() returns immediately.
+    const auto start = std::chrono::steady_clock::now();
+    registry.shutdown_and_drain();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 500ms);
+}
+
+TEST(HttpCancellationRegistryLifecycleTest, CancelAllRemainsReusableForSubsequentRegistrations) {
+    using QuantXCore::utils::HttpCancellationRegistry;
+    using QuantXCore::utils::detail::OperationCancelState;
+
+    HttpCancellationRegistry registry;
+    {
+        auto state1 = std::make_shared<OperationCancelState>();
+        HttpCancellationRegistry::Registration reg1(&registry, state1);
+        EXPECT_FALSE(state1->is_cancelled());
+        registry.cancel_all();
+        EXPECT_TRUE(state1->is_cancelled());
+    }
+
+    {
+        auto state2 = std::make_shared<OperationCancelState>();
+        HttpCancellationRegistry::Registration reg2(&registry, state2);
+        EXPECT_FALSE(state2->is_cancelled());
+    }
+}
+
+TEST(HttpCancellationRegistryLifecycleTest,
+     ConcurrentShutdownCancelAllAndRegistrationStressIsRaceAndDeadlockFree) {
+    using QuantXCore::utils::HttpCancellationRegistry;
+    using QuantXCore::utils::detail::OperationCancelState;
+
+    constexpr int kRounds = 12;
+    constexpr int kWorkerCount = 6;
+
+    for (int round = 0; round < kRounds; ++round) {
+        HttpCancellationRegistry registry;
+        std::atomic<bool> stop_workers{false};
+        std::atomic<int> entered_count{0};
+
+        std::vector<std::thread> workers;
+        workers.reserve(kWorkerCount);
+        for (int i = 0; i < kWorkerCount; ++i) {
+            workers.emplace_back([&] {
+                entered_count.fetch_add(1, std::memory_order_release);
+                while (!stop_workers.load(std::memory_order_acquire)) {
+                    auto state = std::make_shared<OperationCancelState>();
+                    HttpCancellationRegistry::Registration reg(&registry, state);
+                    if (state->is_cancelled()) {
+                        break;
+                    }
+                    (void)state->wait_for(2ms);
+                }
+            });
+        }
+
+        while (entered_count.load(std::memory_order_acquire) < kWorkerCount) {
+            std::this_thread::yield();
+        }
+
+        std::thread cancel_thread([&] {
+            for (int c = 0; c < 4; ++c) {
+                registry.cancel_all();
+                std::this_thread::sleep_for(1ms);
+            }
+        });
+
+        std::thread drain_thread_1([&] { registry.shutdown_and_drain(); });
+        std::thread drain_thread_2([&] { registry.shutdown_and_drain(); });
+
+        stop_workers.store(true, std::memory_order_release);
+        cancel_thread.join();
+        drain_thread_1.join();
+        drain_thread_2.join();
+        for (auto& w : workers) {
+            w.join();
+        }
+    }
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       RestClientDestructionCancelsAndDrainsConcurrentInFlightHttpReads) {
+    constexpr int kConcurrentRequests = 3;
+    ControllableTlsServer server(
+        spot_leaf_,
+        std::vector<ScriptedConnection>(
+            kConcurrentRequests, {ConnectionScript::StallAfterReadNeverRespond, ""}));
+
+    const HttpTimeoutConfig long_timeouts{5000ms, 5000ms, 5000ms, 5000ms, 10000ms, 1000ms};
+    auto client = make_rest_client(server.port(), long_timeouts);
+
+    std::vector<std::optional<RestErrorCode>> codes(kConcurrentRequests);
+    std::vector<std::thread> threads;
+    threads.reserve(kConcurrentRequests);
+
+    for (int i = 0; i < kConcurrentRequests; ++i) {
+        threads.emplace_back([&, i] {
+            const auto res = client->fetch_order_book_snapshot("BTCUSDT", 10);
+            if (res.has_error()) {
+                codes[i] = res.error().code;
+            }
+        });
+    }
+
+    ASSERT_TRUE(server.wait_for_requests_read(kConcurrentRequests, 3000ms));
+
+    // Destroying the client while all 3 requests are stalled in HTTP read must cancel
+    // and drain all in-flight operations before tearing down ctx_ / dns_resolver_.
+    const auto destroy_start = std::chrono::steady_clock::now();
+    client.reset();
+    const auto destroy_elapsed = std::chrono::steady_clock::now() - destroy_start;
+
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    EXPECT_LT(destroy_elapsed, 2000ms);
+    for (int i = 0; i < kConcurrentRequests; ++i) {
+        ASSERT_TRUE(codes[i].has_value()) << "Request " << i << " unexpectedly succeeded";
+        EXPECT_EQ(*codes[i], RestErrorCode::CancelledError);
+    }
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       OmsClientDestructionCancelsAndDrainsConcurrentInFlightHttpReads) {
+    constexpr int kConcurrentRequests = 3;
+    ControllableTlsServer server(
+        spot_leaf_,
+        std::vector<ScriptedConnection>(
+            kConcurrentRequests, {ConnectionScript::StallAfterReadNeverRespond, ""}));
+
+    const HttpTimeoutConfig long_timeouts{5000ms, 5000ms, 5000ms, 5000ms, 10000ms, 1000ms};
+    auto client = make_oms_client(server.port(), long_timeouts);
+
+    std::optional<OmsErrorCode> balance_code;
+    std::optional<OmsErrorCode> query_code;
+    std::optional<OmsErrorCode> place_code;
+
+    std::thread t1([&] {
+        const auto res = client->get_account_balance("USDT");
+        if (res.has_error()) {
+            balance_code = res.error().code;
+        }
+    });
+    std::thread t2([&] {
+        const auto res = client->query_order("BTCUSDT", 42);
+        if (res.error.has_value()) {
+            query_code = res.error->code;
+        }
+    });
+    std::thread t3([&] {
+        OrderRequest req;
+        req.symbol = "BTCUSDT";
+        req.side = OrderSide::BUY;
+        req.type = OrderType::MARKET;
+        req.quantity = 0.01;
+        const auto res = client->place_order(req);
+        if (res.error.has_value()) {
+            place_code = res.error->code;
+        }
+    });
+
+    ASSERT_TRUE(server.wait_for_requests_read(kConcurrentRequests, 3000ms));
+
+    const auto destroy_start = std::chrono::steady_clock::now();
+    client.reset();
+    const auto destroy_elapsed = std::chrono::steady_clock::now() - destroy_start;
+
+    t1.join();
+    t2.join();
+    t3.join();
+
+    EXPECT_LT(destroy_elapsed, 2000ms);
+    ASSERT_TRUE(balance_code.has_value());
+    EXPECT_EQ(*balance_code, OmsErrorCode::CancelledError);
+    ASSERT_TRUE(query_code.has_value());
+    EXPECT_EQ(*query_code, OmsErrorCode::CancelledError);
+    ASSERT_TRUE(place_code.has_value());
+    EXPECT_EQ(*place_code, OmsErrorCode::CancelledError);
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       ClientDestructionCancelsAndDrainsStalledTlsHandshakeAndConnectDelay) {
+    ControllableTlsServer server(
+        spot_leaf_,
+        {
+            {ConnectionScript::StallBeforeTlsHandshake, ""},
+            {ConnectionScript::StallBeforeTlsHandshake, ""},
+        });
+
+    const HttpTimeoutConfig long_timeouts{5000ms, 5000ms, 10000ms, 5000ms, 5000ms, 1000ms};
+    auto rest_client = make_rest_client(server.port(), long_timeouts);
+    auto oms_client = make_oms_client(server.port(), long_timeouts);
+
+    std::optional<RestErrorCode> rest_code;
+    std::optional<OmsErrorCode> oms_code;
+
+    std::thread t_rest([&] {
+        const auto res = rest_client->fetch_order_book_snapshot("BTCUSDT", 10);
+        if (res.has_error()) {
+            rest_code = res.error().code;
+        }
+    });
+    std::thread t_oms([&] {
+        const auto res = oms_client->get_account_balance("USDT");
+        if (res.has_error()) {
+            oms_code = res.error().code;
+        }
+    });
+
+    ASSERT_TRUE(server.wait_for_accepted(2, 3000ms));
+
+    const auto start = std::chrono::steady_clock::now();
+    rest_client.reset();
+    oms_client.reset();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    t_rest.join();
+    t_oms.join();
+
+    EXPECT_LT(elapsed, 2000ms);
+    ASSERT_TRUE(rest_code.has_value());
+    EXPECT_EQ(*rest_code, RestErrorCode::CancelledError);
+    ASSERT_TRUE(oms_code.has_value());
+    EXPECT_EQ(*oms_code, OmsErrorCode::CancelledError);
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       ClientDestructionCancelsAndDrainsInFlightRetryBackoffDelay) {
+    // Force attempt 1 to fail with a retryable connection drop so both clients enter
+    // a long 5000ms retry backoff wait.
+    ControllableTlsServer server(
+        spot_leaf_,
+        {
+            {ConnectionScript::StallMidHttpResponse, ""},
+            {ConnectionScript::StallMidHttpResponse, ""},
+        });
+
+    const HttpTimeoutConfig short_read_timeouts{5000ms, 5000ms, 5000ms, 5000ms, 150ms, 500ms};
+    QuantXCore::utils::HttpRetryPolicy retry_policy;
+    retry_policy.max_retries = 3;
+    retry_policy.base_backoff = 5000ms;
+    retry_policy.max_backoff = 10000ms;
+    retry_policy.max_retry_after = 10000ms;
+    retry_policy.jitter_ratio = 0.0;
+
+    quantxcore::data::detail::RestClientConnectionOverride rest_opts;
+    rest_opts.connect_host = "127.0.0.1";
+    rest_opts.connect_port = std::to_string(server.port());
+    rest_opts.ca_bundle_path = ca_path_;
+    rest_opts.use_system_ca = false;
+    rest_opts.timeouts = short_read_timeouts;
+    rest_opts.retry_policy = retry_policy;
+    auto rest_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        TradingConfig{MarketType::Spot, Environment::SpotTestnet}, std::move(rest_opts));
+
+    quantxcore::execution::detail::OmsClientConnectionOverride oms_opts;
+    oms_opts.connect_host = "127.0.0.1";
+    oms_opts.connect_port = std::to_string(server.port());
+    oms_opts.ca_bundle_path = ca_path_;
+    oms_opts.use_system_ca = false;
+    oms_opts.timeouts = short_read_timeouts;
+    oms_opts.retry_policy = retry_policy;
+    auto oms_client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "test_api_key",
+        "test_api_secret",
+        TradingConfig{MarketType::Spot, Environment::SpotTestnet},
+        std::move(oms_opts));
+
+    std::optional<RestErrorCode> rest_code;
+    std::uint32_t rest_attempts = 0;
+    std::optional<OmsErrorCode> oms_code;
+    std::uint32_t oms_attempts = 0;
+
+    std::thread t_rest([&] {
+        const auto res = rest_client->fetch_order_book_snapshot("BTCUSDT", 10);
+        if (res.has_error()) {
+            rest_code = res.error().code;
+            rest_attempts = res.error().attempts;
+        }
+    });
+    std::thread t_oms([&] {
+        const auto res = oms_client->get_account_balance("USDT");
+        if (res.has_error()) {
+            oms_code = res.error().code;
+            oms_attempts = res.error().attempts;
+        }
+    });
+
+    // Wait for both attempt 1 requests to reach the server, then let the 150ms read timeout
+    // expire so both clients enter the 5000ms retry backoff wait.
+    ASSERT_TRUE(server.wait_for_requests_read(2, 3000ms));
+    std::this_thread::sleep_for(250ms);
+
+    const auto start = std::chrono::steady_clock::now();
+    rest_client.reset();
+    oms_client.reset();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    t_rest.join();
+    t_oms.join();
+
+    EXPECT_LT(elapsed, 2000ms);
+    ASSERT_TRUE(rest_code.has_value());
+    EXPECT_EQ(*rest_code, RestErrorCode::CancelledError);
+    EXPECT_EQ(rest_attempts, 1U);
+    ASSERT_TRUE(oms_code.has_value());
+    EXPECT_EQ(*oms_code, OmsErrorCode::CancelledError);
+    EXPECT_EQ(oms_attempts, 1U);
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       ClientDestructionDrainsInFlightRequestsWhileDnsWorkerIsBlockedInCustomResolve) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_workers = false;
+    std::atomic<int> workers_entered{0};
+    std::promise<void> both_entered;
+    auto both_entered_future = both_entered.get_future();
+
+    auto resolver = std::make_shared<DnsResolverService>(
+        /*worker_count=*/2,
+        /*max_queue_size=*/8,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            if (workers_entered.fetch_add(1, std::memory_order_acq_rel) + 1 == 2) {
+                both_entered.set_value();
+            }
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, 10s, [&] { return release_workers; });
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    struct WorkerReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& release;
+        ~WorkerReleaseGuard() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } release_guard{mu, cv, release_workers};
+
+    const HttpTimeoutConfig long_dns_timeouts{10000ms, 5000ms, 5000ms, 5000ms, 5000ms, 1000ms};
+
+    quantxcore::data::detail::RestClientConnectionOverride rest_opts;
+    rest_opts.connect_host = "blocked-rest-dns.invalid";
+    rest_opts.connect_port = "443";
+    rest_opts.ca_bundle_path = ca_path_;
+    rest_opts.use_system_ca = false;
+    rest_opts.timeouts = long_dns_timeouts;
+    rest_opts.custom_dns_resolver = resolver;
+    auto rest_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        TradingConfig{MarketType::Spot, Environment::SpotTestnet}, std::move(rest_opts));
+
+    quantxcore::execution::detail::OmsClientConnectionOverride oms_opts;
+    oms_opts.connect_host = "blocked-oms-dns.invalid";
+    oms_opts.connect_port = "443";
+    oms_opts.ca_bundle_path = ca_path_;
+    oms_opts.use_system_ca = false;
+    oms_opts.timeouts = long_dns_timeouts;
+    oms_opts.custom_dns_resolver = resolver;
+    auto oms_client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "test_api_key",
+        "test_api_secret",
+        TradingConfig{MarketType::Spot, Environment::SpotTestnet},
+        std::move(oms_opts));
+
+    std::optional<RestErrorCode> rest_code;
+    std::optional<OmsErrorCode> oms_code;
+
+    std::thread t_rest([&] {
+        const auto res = rest_client->fetch_order_book_snapshot("BTCUSDT", 10);
+        if (res.has_error()) {
+            rest_code = res.error().code;
+        }
+    });
+    std::thread t_oms([&] {
+        const auto res = oms_client->get_account_balance("USDT");
+        if (res.has_error()) {
+            oms_code = res.error().code;
+        }
+    });
+
+    ASSERT_EQ(both_entered_future.wait_for(3000ms), std::future_status::ready);
+
+    // Destroy both clients while both DNS worker threads are still blocked inside custom_resolve_fn.
+    // DnsResolveJob::abandon() must unblock and drain both request threads promptly without
+    // waiting for the blocked DNS workers or the 10000ms dns_timeout.
+    const auto destroy_start = std::chrono::steady_clock::now();
+    rest_client.reset();
+    oms_client.reset();
+    const auto destroy_elapsed = std::chrono::steady_clock::now() - destroy_start;
+
+    t_rest.join();
+    t_oms.join();
+
+    EXPECT_LT(destroy_elapsed, 2000ms);
+    ASSERT_TRUE(rest_code.has_value());
+    EXPECT_EQ(*rest_code, RestErrorCode::CancelledError);
+    ASSERT_TRUE(oms_code.has_value());
+    EXPECT_EQ(*oms_code, OmsErrorCode::CancelledError);
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       ExceptionUnwindInMakeRequestUnregistersCleanlyAndNeverDeadlocksShutdown) {
+    // 1. Direct execute_https_with_retry() unwind when make_request() throws.
+    {
+        QuantXCore::utils::HttpCancellationRegistry registry;
+        ssl::context ssl_ctx(ssl::context::tls_client);
+        QuantXCore::utils::HttpRetryPolicy policy;
+        policy.max_retries = 2;
+
+        EXPECT_THROW(
+            (void)QuantXCore::utils::execute_https_with_retry(
+                ssl_ctx,
+                []() -> HttpsRequest { throw std::runtime_error("simulated factory failure"); },
+                policy,
+                /*retry_eligible=*/true,
+                std::stop_token{},
+                &registry),
+            std::runtime_error);
+
+        const auto start = std::chrono::steady_clock::now();
+        registry.shutdown_and_drain();
+        EXPECT_LT(std::chrono::steady_clock::now() - start, 500ms);
+    }
+
+    // 2. BinanceOmsClient SigningFailure inside make_request() (via force_hmac_failure).
+    {
+        quantxcore::execution::detail::OmsClientConnectionOverride oms_opts;
+        oms_opts.connect_host = "127.0.0.1";
+        oms_opts.connect_port = "443";
+        oms_opts.ca_bundle_path = ca_path_;
+        oms_opts.use_system_ca = false;
+        oms_opts.force_hmac_failure = true;
+        auto oms_client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+            "test_api_key",
+            "test_api_secret",
+            TradingConfig{MarketType::Spot, Environment::SpotTestnet},
+            std::move(oms_opts));
+
+        const auto res = oms_client->get_account_balance("USDT");
+        ASSERT_TRUE(res.has_error());
+        EXPECT_EQ(res.error().code, OmsErrorCode::ValidationError);
+        EXPECT_EQ(res.error().field, std::optional<std::string>{"signature"});
+
+        const auto start = std::chrono::steady_clock::now();
+        oms_client.reset();
+        EXPECT_LT(std::chrono::steady_clock::now() - start, 500ms);
+    }
 }
 
 } // namespace

@@ -31,7 +31,7 @@ namespace quantxcore::data {
 /// Machine-readable error classification for Market Data REST requests and parsing.
 enum class RestErrorCode {
     TimeoutError,       ///< Bounded DNS, connect, TLS handshake, HTTP write, or HTTP read timeout expired
-    CancelledError,     ///< Request cancelled via std::stop_token or client cancel_all()
+    CancelledError,     ///< Request cancelled via std::stop_token, client cancel_all(), or local abort/shutdown (e.g. client/resolver shutdown)
     TlsError,           ///< TLS configuration, handshake, certificate, or hostname verification failure
     NetworkError,       ///< DNS resolution, TCP connect, or transport I/O failure
     HttpError,          ///< Non-200 HTTP status returned by the server
@@ -198,6 +198,8 @@ public:
         std::string depth_snapshot_path = "/api/v3/depth",
         QuantXCore::utils::HttpTimeoutConfig timeouts = {},
         QuantXCore::utils::HttpRetryPolicy retry_policy = {});
+    // Cancels and drains already in-flight requests before destroying internal TLS/DNS
+    // resources. Callers must not initiate new calls concurrently with destroying the client.
     ~BinanceRestClient();
 
     // Fetch L2 Order Book Snapshot using the resolved depth snapshot path

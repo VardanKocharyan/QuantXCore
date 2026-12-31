@@ -693,6 +693,8 @@ private:
 ///
 /// Calling `cancel_all()` cancels all currently active operations (both in-flight attempts
 /// and retry delays) without affecting subsequent operations started after `cancel_all()` returns.
+/// Calling `shutdown_and_drain()` (also invoked by `~HttpCancellationRegistry()`) closes the
+/// registry, cancels all active operations, and blocks until all active registrations finish.
 class HttpCancellationRegistry {
 public:
     class Registration {
@@ -701,7 +703,10 @@ public:
                      std::shared_ptr<detail::OperationCancelState> state)
             : registry_(registry), state_(std::move(state)) {
             if (registry_ != nullptr && state_ != nullptr) {
-                registry_->add(state_);
+                if (!registry_->register_state(state_)) {
+                    registry_ = nullptr;
+                    state_->request_cancel();
+                }
             }
         }
 
@@ -719,23 +724,92 @@ public:
         std::shared_ptr<detail::OperationCancelState> state_;
     };
 
+    HttpCancellationRegistry() = default;
+    ~HttpCancellationRegistry() noexcept { shutdown_and_drain(); }
+
+    HttpCancellationRegistry(const HttpCancellationRegistry&) = delete;
+    HttpCancellationRegistry& operator=(const HttpCancellationRegistry&) = delete;
+    HttpCancellationRegistry(HttpCancellationRegistry&&) = delete;
+    HttpCancellationRegistry& operator=(HttpCancellationRegistry&&) = delete;
+
     void cancel_all() noexcept {
         std::vector<std::shared_ptr<detail::OperationCancelState>> snapshot;
+        bool copied = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            snapshot = active_states_;
+            try {
+                snapshot = active_states_;
+                copied = true;
+            } catch (...) {
+                // OOM fallback: cancel in-place under mu_.
+                // Lock order is strictly a DAG:
+                // HttpCancellationRegistry::mu_ -> OperationCancelState::mu_ -> CancelSlot::mu_
+                // -> Asio io_context scheduler mutex.
+                for (const auto& state : active_states_) {
+                    if (state) {
+                        state->request_cancel();
+                    }
+                }
+            }
         }
-        for (const auto& state : snapshot) {
-            if (state) {
-                state->request_cancel();
+        if (copied) {
+            for (const auto& state : snapshot) {
+                if (state) {
+                    state->request_cancel();
+                }
             }
         }
     }
 
+    /// Closes the registry against new registrations, cancels all currently active operations,
+    /// and blocks until every active `Registration` has been destroyed.
+    ///
+    /// Precondition: must NOT be called from a thread currently holding an active `Registration`
+    /// on this registry (doing so would deadlock waiting for its own unregistration).
+    /// Idempotent and safe under concurrent `shutdown_and_drain()`, `cancel_all()`,
+    /// `register_state()`, and `remove()`.
+    void shutdown_and_drain() noexcept {
+        std::vector<std::shared_ptr<detail::OperationCancelState>> snapshot;
+        bool copied = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            closed_ = true;
+            try {
+                snapshot = active_states_;
+                copied = true;
+            } catch (...) {
+                // OOM fallback: cancel in-place under mu_.
+                // Lock order is strictly a DAG:
+                // HttpCancellationRegistry::mu_ -> OperationCancelState::mu_ -> CancelSlot::mu_
+                // -> Asio io_context scheduler mutex.
+                for (const auto& state : active_states_) {
+                    if (state) {
+                        state->request_cancel();
+                    }
+                }
+            }
+        }
+        if (copied) {
+            for (const auto& state : snapshot) {
+                if (state) {
+                    state->request_cancel();
+                }
+            }
+            snapshot.clear();
+        }
+
+        std::unique_lock<std::mutex> lock(mu_);
+        drain_cv_.wait(lock, [this] { return active_states_.empty(); });
+    }
+
 private:
-    void add(const std::shared_ptr<detail::OperationCancelState>& state) {
+    [[nodiscard]] bool register_state(const std::shared_ptr<detail::OperationCancelState>& state) {
         std::lock_guard<std::mutex> lock(mu_);
+        if (closed_) {
+            return false;
+        }
         active_states_.push_back(state);
+        return true;
     }
 
     void remove(const std::shared_ptr<detail::OperationCancelState>& state) noexcept {
@@ -743,9 +817,14 @@ private:
         active_states_.erase(
             std::remove(active_states_.begin(), active_states_.end(), state),
             active_states_.end());
+        if (closed_ && active_states_.empty()) {
+            drain_cv_.notify_all();
+        }
     }
 
     std::mutex mu_;
+    std::condition_variable drain_cv_;
+    bool closed_{false};
     std::vector<std::shared_ptr<detail::OperationCancelState>> active_states_;
 };
 
@@ -997,6 +1076,15 @@ private:
                               const boost::beast::error_code& ec,
                               bool check_tls_category) {
         if (handle_abort_if_needed(phase)) {
+            return;
+        }
+
+        if (ec == boost::asio::error::operation_aborted) {
+            finish_with_error(HttpsError{
+                HttpsErrorCode::CancelledError,
+                phase,
+                std::string(to_string(phase)) + " aborted: " + ec.message(),
+            });
             return;
         }
 

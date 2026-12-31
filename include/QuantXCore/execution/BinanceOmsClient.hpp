@@ -30,7 +30,7 @@ namespace quantxcore::execution {
 /// Machine-readable error classification for OMS REST requests and payload parsing.
 enum class OmsErrorCode {
     TimeoutError,       ///< Bounded DNS, connect, TLS handshake, HTTP write, or HTTP read timeout expired
-    CancelledError,     ///< Request cancelled via std::stop_token or client cancel_all()
+    CancelledError,     ///< Request cancelled via std::stop_token, client cancel_all(), or local abort/shutdown (e.g. client/resolver shutdown)
     TlsError,           ///< TLS configuration, handshake, certificate, or hostname verification failure
     NetworkError,       ///< DNS resolution, TCP connect, or transport I/O failure
     HttpError,          ///< Non-200 HTTP status returned by the exchange
@@ -272,6 +272,8 @@ public:
                            std::move(api_secret),
                            std::string(std::forward<Host>(host)),
                            "443") {}
+    // Cancels and drains already in-flight requests before destroying internal TLS/DNS
+    // resources. Callers must not initiate new calls concurrently with destroying the client.
     ~BinanceOmsClient();
 
     // Send New Order (POST /api/v3/order).

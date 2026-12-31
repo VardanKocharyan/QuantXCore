@@ -818,7 +818,11 @@ public:
                std::move(override_opts)) {}
 
     ~Impl() {
-        cancellation_registry_.cancel_all();
+        shutdown();
+    }
+
+    void shutdown() noexcept {
+        cancellation_registry_.shutdown_and_drain();
     }
 
     OrderResponse place_order(const OrderRequest& req, std::stop_token stop_token) {
@@ -1345,9 +1349,11 @@ private:
     QuantXCore::utils::HttpRetryPolicy retry_policy_;
     QuantXCore::utils::HttpsTransportTestHooks test_hooks_;
     bool force_hmac_failure_{false};
-    QuantXCore::utils::HttpCancellationRegistry cancellation_registry_;
-    QuantXCore::utils::DnsResolverService dns_resolver_;
     ssl::context ctx_;
+    QuantXCore::utils::DnsResolverService dns_resolver_;
+    // Declared last so it is destroyed first, cancelling and draining all in-flight
+    // operations before dns_resolver_ and ctx_ are torn down.
+    QuantXCore::utils::HttpCancellationRegistry cancellation_registry_;
 };
 
 BinanceOmsClient::BinanceOmsClient(std::string api_key,
@@ -1374,7 +1380,11 @@ BinanceOmsClient::BinanceOmsClient(std::string api_key,
 BinanceOmsClient::BinanceOmsClient(TestConstructorTag, std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 
-BinanceOmsClient::~BinanceOmsClient() = default;
+BinanceOmsClient::~BinanceOmsClient() {
+    if (impl_) {
+        impl_->shutdown();
+    }
+}
 
 OrderResponse BinanceOmsClient::place_order(const OrderRequest& req, std::stop_token stop_token) {
     return impl_->place_order(req, std::move(stop_token));
