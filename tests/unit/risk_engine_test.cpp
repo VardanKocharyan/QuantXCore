@@ -1,5 +1,9 @@
 #include "QuantXCore/risk/RiskEngine.hpp"
 
+#include <cmath>
+#include <limits>
+#include <random>
+
 #include <gtest/gtest.h>
 
 #include "QuantXCore/alpha/Signal.hpp"
@@ -249,6 +253,90 @@ TEST(RiskEngineTest, FeeValidationRejectsHighFee) {
 
   EXPECT_TRUE(engine.validate_fee(0.0008));  // 0.08% fee is acceptable
   EXPECT_FALSE(engine.validate_fee(0.0015)); // 0.15% fee exceeds limit
+}
+
+TEST(RiskEngineTest, UpdateBalanceRejectsInvalidCapitalAndPreservesState) {
+  RiskEngine engine(RiskLimits{}, MakeAccountState(10000.0));
+
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const double kInf = std::numeric_limits<double>::infinity();
+
+  EXPECT_FALSE(engine.update_balance(kNaN));
+  EXPECT_FALSE(engine.update_balance(kInf));
+  EXPECT_FALSE(engine.update_balance(-kInf));
+  EXPECT_FALSE(engine.update_balance(-0.01));
+  EXPECT_FALSE(engine.update_balance(-10000.0));
+
+  const AccountState preserved = engine.account_state();
+  EXPECT_DOUBLE_EQ(preserved.balance, 10000.0);
+  EXPECT_DOUBLE_EQ(preserved.peak_balance, 10000.0);
+  EXPECT_DOUBLE_EQ(preserved.daily_start_balance, 10000.0);
+  EXPECT_DOUBLE_EQ(engine.current_drawdown_pct(), 0.0);
+
+  // Genuine zero balance (including -0.0 normalized to +0.0) is accepted.
+  EXPECT_TRUE(engine.update_balance(-0.0));
+  EXPECT_DOUBLE_EQ(engine.account_state().balance, 0.0);
+  EXPECT_FALSE(std::signbit(engine.account_state().balance));
+}
+
+TEST(RiskEngineTest, ResetRejectsInvalidCapitalAndPreservesState) {
+  RiskEngine engine(RiskLimits{}, MakeAccountState(10000.0));
+
+  EXPECT_FALSE(engine.reset(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_FALSE(engine.reset(std::numeric_limits<double>::infinity()));
+  EXPECT_FALSE(engine.reset(-500.0));
+  EXPECT_DOUBLE_EQ(engine.account_state().balance, 10000.0);
+
+  EXPECT_TRUE(engine.reset(5000.0));
+  EXPECT_DOUBLE_EQ(engine.account_state().balance, 5000.0);
+  EXPECT_DOUBLE_EQ(engine.account_state().peak_balance, 5000.0);
+  EXPECT_DOUBLE_EQ(engine.account_state().daily_start_balance, 5000.0);
+}
+
+TEST(RiskEngineTest, ProcessSignalRejectsNonFiniteOrNegativeInitialCapital) {
+  AccountState nan_state = MakeAccountState(10000.0);
+  nan_state.balance = std::numeric_limits<double>::quiet_NaN();
+  RiskEngine nan_engine(RiskLimits{}, nan_state);
+
+  const auto [nan_res, nan_order] = nan_engine.process_signal(MakeBuySignal());
+  EXPECT_EQ(nan_res, RiskCheckResult::REJECTED_MAX_POSITION_SIZE);
+  EXPECT_FALSE(nan_order.has_value());
+
+  AccountState neg_state = MakeAccountState(10000.0);
+  neg_state.balance = -100.0;
+  RiskEngine neg_engine(RiskLimits{}, neg_state);
+
+  const auto [neg_res, neg_order] = neg_engine.process_signal(MakeBuySignal());
+  EXPECT_EQ(neg_res, RiskCheckResult::REJECTED_MAX_POSITION_SIZE);
+  EXPECT_FALSE(neg_order.has_value());
+}
+
+TEST(RiskEngineTest, BalanceStateInvariantsHoldAcrossMixedValidAndInvalidUpdates) {
+  RiskEngine engine(RiskLimits{}, MakeAccountState(1000.0));
+  std::mt19937_64 rng(0x5150'B41A'4CE0ULL);
+  std::uniform_real_distribution<double> valid_dist(0.0, 50000.0);
+
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const double kInf = std::numeric_limits<double>::infinity();
+
+  for (int i = 0; i < 200; ++i) {
+    const AccountState before = engine.account_state();
+    if (i % 4 == 0) {
+      const double bad = (i % 12 == 0) ? kNaN : ((i % 8 == 0) ? kInf : -valid_dist(rng) - 1.0);
+      EXPECT_FALSE(engine.update_balance(bad));
+      const AccountState after = engine.account_state();
+      EXPECT_DOUBLE_EQ(after.balance, before.balance);
+      EXPECT_DOUBLE_EQ(after.peak_balance, before.peak_balance);
+    } else {
+      const double good = valid_dist(rng);
+      EXPECT_TRUE(engine.update_balance(good));
+      const AccountState after = engine.account_state();
+      EXPECT_TRUE(std::isfinite(after.balance));
+      EXPECT_GE(after.balance, 0.0);
+      EXPECT_GE(after.peak_balance, after.balance);
+      EXPECT_GE(after.peak_balance, before.peak_balance);
+    }
+  }
 }
 
 }  // namespace

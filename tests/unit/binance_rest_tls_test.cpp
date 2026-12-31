@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -183,10 +184,13 @@ void write_text_file(const std::filesystem::path& path, const std::string& conte
 
 class LocalTlsHttpServer {
 public:
-    LocalTlsHttpServer(const TestCertKeyPair& leaf, std::string response_body)
+    LocalTlsHttpServer(const TestCertKeyPair& leaf,
+                       std::string response_body,
+                       http::status response_status = http::status::ok)
         : ssl_ctx_(ssl::context::tls_server),
           acceptor_(ioc_, tcp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0)),
-          response_body_(std::move(response_body)) {
+          response_body_(std::move(response_body)),
+          response_status_(response_status) {
         const std::string cert_pem = cert_to_pem(leaf.cert.get());
         const std::string key_pem = key_to_pem(leaf.key.get());
         ssl_ctx_.use_certificate_chain(asio::buffer(cert_pem));
@@ -311,7 +315,7 @@ private:
         }
         cv_.notify_all();
 
-        http::response<http::string_body> res{http::status::ok, req.version()};
+        http::response<http::string_body> res{response_status_, req.version()};
         res.set(http::field::content_type, "application/json");
         res.body() = response_body_;
         res.prepare_payload();
@@ -325,6 +329,7 @@ private:
     tcp::acceptor acceptor_;
     std::uint16_t port_{0};
     std::string response_body_;
+    http::status response_status_{http::status::ok};
     std::atomic<bool> stopped_{false};
     std::thread thread_;
 
@@ -389,16 +394,22 @@ TEST_F(BinanceRestClientTlsTest, HandshakeSucceedsWithTrustedCaAndMatchingHostna
     auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
         "api.binance.com", "443", std::move(override_opts));
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 123456);
+    ASSERT_TRUE(result.ok()) << result.error().message;
+    const auto& snapshot = result.value();
+    EXPECT_EQ(snapshot.last_update_id, 123456u);
+    EXPECT_EQ(snapshot.symbol, "BTCUSDT");
+    EXPECT_TRUE(snapshot.received_time_ms.has_value());
+    EXPECT_FALSE(snapshot.event_time_ms.has_value());
+    EXPECT_FALSE(snapshot.transaction_time_ms.has_value());
     ASSERT_EQ(snapshot.bids.size(), 2u);
-    EXPECT_DOUBLE_EQ(snapshot.bids[0].first, 43000.50);
-    EXPECT_DOUBLE_EQ(snapshot.bids[0].second, 1.25);
+    EXPECT_DOUBLE_EQ(snapshot.bids[0].price, 43000.50);
+    EXPECT_DOUBLE_EQ(snapshot.bids[0].quantity, 1.25);
     ASSERT_EQ(snapshot.asks.size(), 2u);
-    EXPECT_DOUBLE_EQ(snapshot.asks[0].first, 43001.00);
-    EXPECT_DOUBLE_EQ(snapshot.asks[0].second, 0.75);
+    EXPECT_DOUBLE_EQ(snapshot.asks[0].price, 43001.00);
+    EXPECT_DOUBLE_EQ(snapshot.asks[0].quantity, 0.75);
 
     EXPECT_TRUE(server.http_request_received());
     EXPECT_EQ(server.observed_sni(), "api.binance.com");
@@ -420,10 +431,11 @@ TEST_F(BinanceRestClientTlsTest, CustomEndpointHostnameUsesActualEndpointForSniA
     auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
         "testnet.binance.vision", "443", std::move(override_opts));
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 10);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 10);
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 123456);
+    ASSERT_TRUE(result.ok()) << result.error().message;
+    EXPECT_EQ(result.value().last_update_id, 123456u);
     EXPECT_TRUE(server.http_request_received());
     EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
     EXPECT_EQ(server.observed_host_header(), "testnet.binance.vision");
@@ -444,14 +456,14 @@ TEST_F(BinanceRestClientTlsTest, RejectsUntrustedCertificateWithSystemCaOnly) {
     auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
         "api.binance.com", "443", std::move(override_opts));
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
 
     EXPECT_TRUE(server.wait_for_handshake_failure(3s));
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 0);
-    EXPECT_TRUE(snapshot.bids.empty());
-    EXPECT_TRUE(snapshot.asks.empty());
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::TlsError);
+    EXPECT_FALSE(result.error().message.empty());
     EXPECT_FALSE(server.http_request_received());
 }
 
@@ -469,14 +481,14 @@ TEST_F(BinanceRestClientTlsTest, RejectsCertificateSignedByWrongCa) {
     auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
         "api.binance.com", "443", std::move(override_opts));
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
 
     EXPECT_TRUE(server.wait_for_handshake_failure(3s));
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 0);
-    EXPECT_TRUE(snapshot.bids.empty());
-    EXPECT_TRUE(snapshot.asks.empty());
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::TlsError);
+    EXPECT_FALSE(result.error().message.empty());
     EXPECT_FALSE(server.http_request_received());
 }
 
@@ -495,14 +507,14 @@ TEST_F(BinanceRestClientTlsTest, RejectsCertificateWithMismatchedHostname) {
     auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
         "api.binance.com", "443", std::move(override_opts));
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
 
     EXPECT_TRUE(server.wait_for_handshake_failure(3s));
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 0);
-    EXPECT_TRUE(snapshot.bids.empty());
-    EXPECT_TRUE(snapshot.asks.empty());
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::TlsError);
+    EXPECT_FALSE(result.error().message.empty());
     EXPECT_FALSE(server.http_request_received());
     EXPECT_EQ(server.observed_sni(), "api.binance.com");
 }
@@ -522,12 +534,12 @@ TEST_F(BinanceRestClientTlsTest, FailsClosedWhenTlsHostnameIsInvalid) {
     auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
         "api.binance.com", "443", std::move(override_opts));
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 0);
-    EXPECT_TRUE(snapshot.bids.empty());
-    EXPECT_TRUE(snapshot.asks.empty());
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::TlsError);
+    EXPECT_FALSE(result.error().message.empty());
     EXPECT_FALSE(server.accepted_connection());
     EXPECT_FALSE(server.http_request_received());
 }
@@ -546,12 +558,90 @@ TEST_F(BinanceRestClientTlsTest, IpLiteralEndpointOmitsSniAndVerifiesIpSan) {
     auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
         "127.0.0.1", std::to_string(server.port()), std::move(override_opts));
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 123456);
+    ASSERT_TRUE(result.ok()) << result.error().message;
+    EXPECT_EQ(result.value().last_update_id, 123456u);
     EXPECT_TRUE(server.http_request_received());
     EXPECT_TRUE(server.observed_sni().empty());
+    const std::string expected_host_header =
+        (server.port() == 443U) ? "127.0.0.1" : ("127.0.0.1:" + std::to_string(server.port()));
+    EXPECT_EQ(server.observed_host_header(), expected_host_header);
+}
+
+TEST_F(BinanceRestClientTlsTest, CustomNonDefaultPortAndBracketedIpv6FormatWireHostHeader) {
+    // 1. Custom DNS host with non-443 port includes :port on the wire.
+    {
+        const auto leaf = make_test_leaf(
+            trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 2071);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "testnet.binance.vision", "8443", std::move(override_opts));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.ok()) << result.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
+        EXPECT_EQ(server.observed_host_header(), "testnet.binance.vision:8443");
+    }
+
+    // 2. Bracketed IPv6 on default port 443 omits :443, keeps brackets on wire, normalizes host.
+    {
+        const auto leaf = make_test_leaf(trusted_ca_, "::1", "IP:::1", 2072);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "[::1]", "443", std::move(override_opts));
+        EXPECT_EQ(client->resolved_endpoint(), (QuantXCore::config::Endpoint{"::1", "443"}));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.ok()) << result.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_TRUE(server.observed_sni().empty());
+        EXPECT_EQ(server.observed_host_header(), "[::1]");
+    }
+
+    // 3. Bracketed IPv6 on non-443 port formats as [::1]:8443 on wire.
+    {
+        const auto leaf = make_test_leaf(trusted_ca_, "::1", "IP:::1", 2073);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "[::1]", "8443", std::move(override_opts));
+        EXPECT_EQ(client->resolved_endpoint(), (QuantXCore::config::Endpoint{"::1", "8443"}));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.ok()) << result.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_TRUE(server.observed_sni().empty());
+        EXPECT_EQ(server.observed_host_header(), "[::1]:8443");
+    }
 }
 
 TEST(BinanceRestClientEndpointConfigTest, DefaultConfigResolvesToSpotTestnet) {
@@ -734,10 +824,12 @@ TEST_F(BinanceRestClientTlsTest, SpotTestnetConfigUsesTestnetHostAndSpotDepthPat
               (QuantXCore::config::Endpoint{"testnet.binance.vision", "443"}));
     EXPECT_EQ(client->depth_snapshot_path(), "/api/v3/depth");
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 123456);
+    ASSERT_TRUE(result.ok()) << result.error().message;
+    const auto& snapshot = result.value();
+    EXPECT_EQ(snapshot.last_update_id, 123456u);
     ASSERT_EQ(snapshot.bids.size(), 2u);
     ASSERT_EQ(snapshot.asks.size(), 2u);
     EXPECT_TRUE(server.http_request_received());
@@ -769,10 +861,12 @@ TEST_F(BinanceRestClientTlsTest, SpotProductionConfigUsesProductionHostAndSpotDe
               (QuantXCore::config::Endpoint{"api.binance.com", "443"}));
     EXPECT_EQ(client->depth_snapshot_path(), "/api/v3/depth");
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 123456);
+    ASSERT_TRUE(result.ok()) << result.error().message;
+    const auto& snapshot = result.value();
+    EXPECT_EQ(snapshot.last_update_id, 123456u);
     ASSERT_EQ(snapshot.bids.size(), 2u);
     ASSERT_EQ(snapshot.asks.size(), 2u);
     EXPECT_TRUE(server.http_request_received());
@@ -806,16 +900,22 @@ TEST_F(BinanceRestClientTlsTest, FuturesTestnetConfigUsesFuturesTestnetHostAndFu
               (QuantXCore::config::Endpoint{"demo-fapi.binance.com", "443"}));
     EXPECT_EQ(client->depth_snapshot_path(), "/fapi/v1/depth");
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 987654);
+    ASSERT_TRUE(result.ok()) << result.error().message;
+    const auto& snapshot = result.value();
+    EXPECT_EQ(snapshot.last_update_id, 987654u);
+    EXPECT_EQ(snapshot.event_time_ms, 1700000000100LL);
+    EXPECT_EQ(snapshot.transaction_time_ms, 1700000000099LL);
+    EXPECT_TRUE(snapshot.received_time_ms.has_value());
+    EXPECT_EQ(snapshot.symbol, "BTCUSDT");
     ASSERT_EQ(snapshot.bids.size(), 1u);
-    EXPECT_DOUBLE_EQ(snapshot.bids[0].first, 43000.50);
-    EXPECT_DOUBLE_EQ(snapshot.bids[0].second, 1.25);
+    EXPECT_DOUBLE_EQ(snapshot.bids[0].price, 43000.50);
+    EXPECT_DOUBLE_EQ(snapshot.bids[0].quantity, 1.25);
     ASSERT_EQ(snapshot.asks.size(), 1u);
-    EXPECT_DOUBLE_EQ(snapshot.asks[0].first, 43001.00);
-    EXPECT_DOUBLE_EQ(snapshot.asks[0].second, 0.75);
+    EXPECT_DOUBLE_EQ(snapshot.asks[0].price, 43001.00);
+    EXPECT_DOUBLE_EQ(snapshot.asks[0].quantity, 0.75);
     EXPECT_TRUE(server.http_request_received());
     EXPECT_EQ(server.observed_sni(), "demo-fapi.binance.com");
     EXPECT_EQ(server.observed_host_header(), "demo-fapi.binance.com");
@@ -847,10 +947,16 @@ TEST_F(BinanceRestClientTlsTest, FuturesProductionConfigUsesFuturesProductionHos
               (QuantXCore::config::Endpoint{"fapi.binance.com", "443"}));
     EXPECT_EQ(client->depth_snapshot_path(), "/fapi/v1/depth");
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 555444);
+    ASSERT_TRUE(result.ok()) << result.error().message;
+    const auto& snapshot = result.value();
+    EXPECT_EQ(snapshot.last_update_id, 555444u);
+    EXPECT_EQ(snapshot.event_time_ms, 1700000000200LL);
+    EXPECT_EQ(snapshot.transaction_time_ms, 1700000000199LL);
+    EXPECT_TRUE(snapshot.received_time_ms.has_value());
+    EXPECT_EQ(snapshot.symbol, "BTCUSDT");
     ASSERT_EQ(snapshot.bids.size(), 1u);
     ASSERT_EQ(snapshot.asks.size(), 1u);
     EXPECT_TRUE(server.http_request_received());
@@ -936,14 +1042,14 @@ TEST_F(BinanceRestClientTlsTest, RejectsProductionCertificateWhenConfiguredForSp
     auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
         config, std::move(override_opts));
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
 
     EXPECT_TRUE(server.wait_for_handshake_failure(3s));
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 0);
-    EXPECT_TRUE(snapshot.bids.empty());
-    EXPECT_TRUE(snapshot.asks.empty());
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::TlsError);
+    EXPECT_FALSE(result.error().message.empty());
     EXPECT_FALSE(server.http_request_received());
     EXPECT_EQ(server.observed_sni(), "testnet.binance.vision");
 }
@@ -966,14 +1072,585 @@ TEST_F(BinanceRestClientTlsTest, RejectsProductionCertificateWhenConfiguredForFu
     auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
         config, std::move(override_opts));
 
-    const auto snapshot = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
 
     EXPECT_TRUE(server.wait_for_handshake_failure(3s));
     server.stop();
 
-    EXPECT_EQ(snapshot.last_update_id, 0);
-    EXPECT_TRUE(snapshot.bids.empty());
-    EXPECT_TRUE(snapshot.asks.empty());
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::TlsError);
+    EXPECT_FALSE(result.error().message.empty());
     EXPECT_FALSE(server.http_request_received());
     EXPECT_EQ(server.observed_sni(), "demo-fapi.binance.com");
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsHttpErrorWithExchangeCodeOnBinanceJsonError) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 215);
+    LocalTlsHttpServer server(
+        leaf,
+        R"({"code":-1121,"msg":"Invalid symbol."})",
+        http::status::bad_request);
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        "api.binance.com", "443", std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("INVALIDSYM", 5);
+    server.stop();
+
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::HttpError);
+    EXPECT_EQ(result.error().http_status, 400u);
+    EXPECT_EQ(result.error().exchange_code, -1121);
+    EXPECT_NE(result.error().message.find("Invalid symbol."), std::string::npos);
+    EXPECT_TRUE(server.http_request_received());
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsHttpErrorOnNonJsonServerError) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 216);
+    LocalTlsHttpServer server(
+        leaf,
+        "Service Unavailable",
+        http::status::service_unavailable);
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        "api.binance.com", "443", std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::HttpError);
+    EXPECT_EQ(result.error().http_status, 503u);
+    EXPECT_FALSE(result.error().exchange_code.has_value());
+    EXPECT_NE(result.error().message.find("Service Unavailable"), std::string::npos);
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsJsonParseErrorOnMalformedHttp200Body) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 217);
+    LocalTlsHttpServer server(leaf, R"({"lastUpdateId": 123, "bids": [)");
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        "api.binance.com", "443", std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::JsonParseError);
+    EXPECT_FALSE(result.error().message.empty());
+    EXPECT_TRUE(server.http_request_received());
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsValidationErrorAtomicallyOnInvalidLevelOverHttps) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 218);
+    LocalTlsHttpServer server(
+        leaf,
+        R"({"lastUpdateId":123456,"bids":[["43000.50","1.25"]],"asks":[["43001.00","0.75"],["43002.00","-0.10"]]})");
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        "api.binance.com", "443", std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::ValidationError);
+    EXPECT_EQ(result.error().field, "asks[1][1]");
+    EXPECT_THROW((void)result.value(), std::bad_variant_access);
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsNumericParseErrorAtomicallyOnMalformedNumberOverHttps) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 221);
+    LocalTlsHttpServer server(
+        leaf,
+        R"({"lastUpdateId":123456,"bids":[["43000.50","1.25"]],"asks":[["43001.00","0.75"],["43002.00","1.50abc"]]})");
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        "api.binance.com", "443", std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::NumericParseError);
+    EXPECT_EQ(result.error().field, "asks[1][1]");
+    EXPECT_THROW((void)result.value(), std::bad_variant_access);
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsSchemaErrorAtomicallyOnMissingFieldOverHttps) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 222);
+    LocalTlsHttpServer server(
+        leaf,
+        R"({"lastUpdateId":123456,"bids":[["43000.50","1.25"]]})");
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        "api.binance.com", "443", std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::SchemaError);
+    EXPECT_EQ(result.error().field, "asks");
+    EXPECT_THROW((void)result.value(), std::bad_variant_access);
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsNetworkErrorOnConnectionRefused) {
+    asio::io_context ioc;
+    tcp::acceptor probe(ioc, tcp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0));
+    const std::uint16_t closed_port = probe.local_endpoint().port();
+    probe.close();
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(closed_port);
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        "api.binance.com", "443", std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::NetworkError);
+    EXPECT_FALSE(result.error().message.empty());
+    EXPECT_THROW((void)result.value(), std::bad_variant_access);
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsHttpErrorWithoutWraparoundOnOversizedUnsignedExchangeCode) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 223);
+    for (const std::string_view body : {
+             std::string_view{R"({"code":18446744073709551615,"msg":"Max uint64 code"})"},
+             std::string_view{R"({"code":9223372036854775808,"msg":"Above int64 max"})"},
+         }) {
+        LocalTlsHttpServer server(leaf, std::string(body), http::status::bad_request);
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "api.binance.com", "443", std::move(override_opts));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.has_error());
+        EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::HttpError);
+        EXPECT_EQ(result.error().http_status, 400u);
+        EXPECT_FALSE(result.error().exchange_code.has_value());
+        EXPECT_EQ(result.error().message.find("Binance code"), std::string::npos);
+    }
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsHttpErrorWithValidPositiveUnsignedExchangeCode) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 224);
+    LocalTlsHttpServer server(
+        leaf,
+        R"({"code":9223372036854775807,"msg":"Max int64 code"})",
+        http::status::bad_request);
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        "api.binance.com", "443", std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::HttpError);
+    EXPECT_EQ(result.error().http_status, 400u);
+    EXPECT_EQ(result.error().exchange_code, std::numeric_limits<std::int64_t>::max());
+    EXPECT_NE(result.error().message.find("Max int64 code"), std::string::npos);
+}
+
+TEST_F(BinanceRestClientTlsTest, BoundsLongJsonErrorMessageAndRawErrorBodyTo256Bytes) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "api.binance.com", "DNS:api.binance.com", 225);
+
+    {
+        const std::string long_msg(500, 'x');
+        const std::string json_body = R"({"code":-1000,"msg":")" + long_msg + R"("})";
+        LocalTlsHttpServer server(leaf, json_body, http::status::bad_request);
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "api.binance.com", "443", std::move(override_opts));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.has_error());
+        EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::HttpError);
+        EXPECT_EQ(result.error().http_status, 400u);
+        EXPECT_EQ(result.error().exchange_code, -1000);
+        const std::string expected_suffix = std::string(256, 'x') + "...";
+        EXPECT_NE(result.error().message.find(expected_suffix), std::string::npos);
+        EXPECT_EQ(result.error().message.find(std::string(257, 'x')), std::string::npos);
+    }
+
+    {
+        const std::string long_body(500, 'z');
+        LocalTlsHttpServer server(leaf, long_body, http::status::bad_gateway);
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "api.binance.com", "443", std::move(override_opts));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.has_error());
+        EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::HttpError);
+        EXPECT_EQ(result.error().http_status, 502u);
+        EXPECT_FALSE(result.error().exchange_code.has_value());
+        const std::string expected_suffix = std::string(256, 'z') + "...";
+        EXPECT_NE(result.error().message.find(expected_suffix), std::string::npos);
+        EXPECT_EQ(result.error().message.find(std::string(257, 'z')), std::string::npos);
+    }
+
+    {
+        LocalTlsHttpServer server(leaf, "", http::status::internal_server_error);
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            "api.binance.com", "443", std::move(override_opts));
+
+        const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+        server.stop();
+
+        ASSERT_TRUE(result.has_error());
+        EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::HttpError);
+        EXPECT_EQ(result.error().http_status, 500u);
+        EXPECT_FALSE(result.error().exchange_code.has_value());
+        EXPECT_EQ(result.error().message, "HTTP status 500");
+    }
+}
+
+TEST_F(BinanceRestClientTlsTest, ReturnsNetworkErrorWhenPeerClosesTcpDuringTlsHandshake) {
+    asio::io_context server_ioc;
+    tcp::acceptor acceptor(server_ioc, tcp::endpoint(asio::ip::make_address_v4("127.0.0.1"), 0));
+    const std::uint16_t port = acceptor.local_endpoint().port();
+
+    std::thread server_thread([&] {
+        boost::system::error_code accept_ec;
+        tcp::socket peer(server_ioc);
+        acceptor.accept(peer, accept_ec);
+        if (!accept_ec) {
+            boost::system::error_code close_ec;
+            peer.shutdown(tcp::socket::shutdown_both, close_ec);
+            peer.close(close_ec);
+        }
+    });
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(port);
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        "api.binance.com", "443", std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server_thread.join();
+
+    ASSERT_TRUE(result.has_error());
+    EXPECT_EQ(result.error().code, quantxcore::data::RestErrorCode::NetworkError);
+    EXPECT_FALSE(result.error().message.empty());
+    EXPECT_THROW((void)result.value(), std::bad_variant_access);
+}
+
+TEST_F(BinanceRestClientTlsTest, ParsedSnapshotFeedsDirectlyIntoOrderBookSync) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 220);
+    LocalTlsHttpServer server(leaf, sample_depth_response());
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::Spot,
+        QuantXCore::config::Environment::SpotTestnet,
+    };
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        config, std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    ASSERT_TRUE(result.ok()) << result.error().message;
+
+    QuantXCore::data::OrderBook book;
+    QuantXCore::data::OrderBookSync sync("BTCUSDT", QuantXCore::config::MarketType::Spot, book);
+
+    QuantXCore::data::DepthEvent bridge;
+    bridge.symbol = "BTCUSDT";
+    bridge.first_update_id = 123457;
+    bridge.final_update_id = 123457;
+    bridge.bids = {{43000.75, 0.50}};
+    ASSERT_EQ(sync.process_depth_event(bridge), QuantXCore::data::SyncResult::Buffered);
+
+    ASSERT_EQ(sync.apply_snapshot(result.value()), QuantXCore::data::SyncResult::Applied);
+    EXPECT_TRUE(sync.is_in_sync());
+    EXPECT_EQ(sync.last_applied_update_id(), 123457u);
+    ASSERT_TRUE(book.get_best_bid().has_value());
+    EXPECT_DOUBLE_EQ(book.get_best_bid()->price, 43000.75);
+    ASSERT_TRUE(book.get_best_ask().has_value());
+    EXPECT_DOUBLE_EQ(book.get_best_ask()->price, 43001.00);
+}
+
+TEST_F(BinanceRestClientTlsTest, FuturesParsedSnapshotFeedsDirectlyIntoOrderBookSyncWithPuChainedBridge) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "demo-fapi.binance.com", "DNS:demo-fapi.binance.com", 226);
+    const std::string futures_depth_response =
+        R"({"lastUpdateId":987654,"E":1700000000100,"T":1700000000099,"bids":[["43000.50","1.25"]],"asks":[["43001.00","0.75"]]})";
+    LocalTlsHttpServer server(leaf, futures_depth_response);
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    const QuantXCore::config::TradingConfig config{
+        QuantXCore::config::MarketType::UsdMFutures,
+        QuantXCore::config::Environment::FuturesTestnet,
+    };
+    auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        config, std::move(override_opts));
+
+    const auto result = client->fetch_order_book_snapshot("BTCUSDT", 5);
+    server.stop();
+
+    ASSERT_TRUE(result.ok()) << result.error().message;
+    EXPECT_EQ(result.value().last_update_id, 987654u);
+    EXPECT_EQ(result.value().event_time_ms, 1700000000100LL);
+    EXPECT_EQ(result.value().transaction_time_ms, 1700000000099LL);
+
+    QuantXCore::data::OrderBook book;
+    QuantXCore::data::OrderBookSync sync(
+        "BTCUSDT", QuantXCore::config::MarketType::UsdMFutures, book);
+
+    // Stale event prior to snapshot (u < L) is discarded during bootstrap.
+    QuantXCore::data::DepthEvent stale;
+    stale.symbol = "BTCUSDT";
+    stale.pu_update_id = 987640;
+    stale.first_update_id = 987641;
+    stale.final_update_id = 987650;
+    stale.bids = {{42990.00, 10.0}};
+    ASSERT_EQ(sync.process_depth_event(stale), QuantXCore::data::SyncResult::Buffered);
+
+    // Valid Futures bridge event satisfying U <= L <= u with pu < U.
+    QuantXCore::data::DepthEvent bridge;
+    bridge.symbol = "BTCUSDT";
+    bridge.pu_update_id = 987650;
+    bridge.first_update_id = 987651;
+    bridge.final_update_id = 987656;
+    bridge.bids = {{43000.75, 2.00}};
+    ASSERT_EQ(sync.process_depth_event(bridge), QuantXCore::data::SyncResult::Buffered);
+
+    // Follow-up buffered event strictly pu-chained to bridge (pu == 987656).
+    QuantXCore::data::DepthEvent chained_replay;
+    chained_replay.symbol = "BTCUSDT";
+    chained_replay.pu_update_id = 987656;
+    chained_replay.first_update_id = 987658;
+    chained_replay.final_update_id = 987660;
+    chained_replay.asks = {{43000.90, 1.50}};
+    ASSERT_EQ(sync.process_depth_event(chained_replay), QuantXCore::data::SyncResult::Buffered);
+
+    ASSERT_EQ(sync.apply_snapshot(result.value()), QuantXCore::data::SyncResult::Applied);
+    EXPECT_TRUE(sync.is_in_sync());
+    EXPECT_EQ(sync.last_applied_update_id(), 987660u);
+    ASSERT_TRUE(book.get_best_bid().has_value());
+    EXPECT_DOUBLE_EQ(book.get_best_bid()->price, 43000.75);
+    ASSERT_TRUE(book.get_best_ask().has_value());
+    EXPECT_DOUBLE_EQ(book.get_best_ask()->price, 43000.90);
+
+    // Live pu-chained delta continues seamlessly after bootstrap.
+    QuantXCore::data::DepthEvent live_delta;
+    live_delta.symbol = "BTCUSDT";
+    live_delta.pu_update_id = 987660;
+    live_delta.first_update_id = 987661;
+    live_delta.final_update_id = 987662;
+    live_delta.bids = {{43000.80, 3.00}};
+    ASSERT_EQ(sync.process_depth_event(live_delta), QuantXCore::data::SyncResult::Applied);
+    EXPECT_EQ(sync.last_applied_update_id(), 987662u);
+    ASSERT_TRUE(book.get_best_bid().has_value());
+    EXPECT_DOUBLE_EQ(book.get_best_bid()->price, 43000.80);
+}
+
+TEST_F(BinanceRestClientTlsTest, InvalidDepthRequestsFailBeforeAnyNetworkConnection) {
+    const auto leaf = make_test_leaf(
+        trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 227);
+    LocalTlsHttpServer server(leaf, sample_depth_response());
+
+    quantxcore::data::detail::RestClientConnectionOverride override_opts;
+    override_opts.connect_host = "127.0.0.1";
+    override_opts.connect_port = std::to_string(server.port());
+    override_opts.ca_bundle_path = trusted_ca_pem_path_;
+    override_opts.use_system_ca = false;
+
+    auto spot_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        QuantXCore::config::TradingConfig{
+            QuantXCore::config::MarketType::Spot,
+            QuantXCore::config::Environment::SpotTestnet,
+        },
+        override_opts);
+
+    const auto bad_sym = spot_client->fetch_order_book_snapshot("BTCUSDT&limit=1", 5);
+    const auto bad_spot_limit = spot_client->fetch_order_book_snapshot("BTCUSDT", 5001);
+
+    auto futures_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        QuantXCore::config::TradingConfig{
+            QuantXCore::config::MarketType::UsdMFutures,
+            QuantXCore::config::Environment::FuturesTestnet,
+        },
+        std::move(override_opts));
+
+    const auto bad_futures_limit = futures_client->fetch_order_book_snapshot("BTCUSDT", 5000);
+    server.stop();
+
+    ASSERT_TRUE(bad_sym.has_error());
+    EXPECT_EQ(bad_sym.error().code, quantxcore::data::RestErrorCode::ValidationError);
+    EXPECT_EQ(bad_sym.error().field, "symbol");
+    EXPECT_EQ(bad_sym.error().attempts, 0u);
+
+    ASSERT_TRUE(bad_spot_limit.has_error());
+    EXPECT_EQ(bad_spot_limit.error().code, quantxcore::data::RestErrorCode::ValidationError);
+    EXPECT_EQ(bad_spot_limit.error().field, "limit");
+    EXPECT_EQ(bad_spot_limit.error().attempts, 0u);
+
+    ASSERT_TRUE(bad_futures_limit.has_error());
+    EXPECT_EQ(bad_futures_limit.error().code, quantxcore::data::RestErrorCode::ValidationError);
+    EXPECT_EQ(bad_futures_limit.error().field, "limit");
+    EXPECT_EQ(bad_futures_limit.error().attempts, 0u);
+
+    EXPECT_FALSE(server.http_request_received());
+}
+
+TEST_F(BinanceRestClientTlsTest, ValidSpotAndFuturesDepthLimitsReachServerWithExactTarget) {
+    // Spot boundary limit = 5000.
+    {
+        const auto leaf = make_test_leaf(
+            trusted_ca_, "testnet.binance.vision", "DNS:testnet.binance.vision", 228);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            QuantXCore::config::TradingConfig{
+                QuantXCore::config::MarketType::Spot,
+                QuantXCore::config::Environment::SpotTestnet,
+            },
+            std::move(override_opts));
+
+        const auto res = client->fetch_order_book_snapshot("BTCUSDT", 5000);
+        server.stop();
+
+        ASSERT_TRUE(res.ok()) << res.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_EQ(server.observed_target(), "/api/v3/depth?symbol=BTCUSDT&limit=5000");
+    }
+
+    // Futures allowed limit = 1000.
+    {
+        const auto leaf = make_test_leaf(
+            trusted_ca_, "demo-fapi.binance.com", "DNS:demo-fapi.binance.com", 229);
+        LocalTlsHttpServer server(leaf, sample_depth_response());
+
+        quantxcore::data::detail::RestClientConnectionOverride override_opts;
+        override_opts.connect_host = "127.0.0.1";
+        override_opts.connect_port = std::to_string(server.port());
+        override_opts.ca_bundle_path = trusted_ca_pem_path_;
+        override_opts.use_system_ca = false;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            QuantXCore::config::TradingConfig{
+                QuantXCore::config::MarketType::UsdMFutures,
+                QuantXCore::config::Environment::FuturesTestnet,
+            },
+            std::move(override_opts));
+
+        const auto res = client->fetch_order_book_snapshot("BTCUSDT_240628", 1000);
+        server.stop();
+
+        ASSERT_TRUE(res.ok()) << res.error().message;
+        EXPECT_TRUE(server.http_request_received());
+        EXPECT_EQ(server.observed_target(), "/fapi/v1/depth?symbol=BTCUSDT_240628&limit=1000");
+    }
 }

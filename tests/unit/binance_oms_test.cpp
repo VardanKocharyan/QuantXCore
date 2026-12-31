@@ -1,6 +1,7 @@
 #include <array>
 #include <cstddef>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -175,6 +176,69 @@ TEST(BinanceOmsClientEndpointConfigTest, DomainOracleMatchesEndpointRegistry) {
                 EXPECT_THROW((void)BinanceOmsClient("test-api-key", "test-api-secret", config),
                              std::invalid_argument);
             }
+        }
+    }
+}
+
+TEST(BinanceOmsClientMarketGuardTest, UnsupportedMarketErrorCodeToString) {
+    EXPECT_EQ(to_string(OmsErrorCode::UnsupportedMarket), "UnsupportedMarket");
+}
+
+TEST(BinanceOmsClientMarketGuardTest, FuturesTradingConfigsFailClosedAcrossAllFourOperations) {
+    const std::array<QuantXCore::config::TradingConfig, 2> futures_configs = {{
+        {QuantXCore::config::MarketType::UsdMFutures,
+         QuantXCore::config::Environment::FuturesTestnet},
+        {QuantXCore::config::MarketType::UsdMFutures,
+         QuantXCore::config::Environment::Production},
+    }};
+
+    OrderRequest req;
+    req.symbol = "BTCUSDT";
+    req.side = OrderSide::BUY;
+    req.type = OrderType::LIMIT;
+    req.quantity = 0.01;
+    req.price = 50000.0;
+    req.time_in_force = TimeInForce::GTC;
+
+    std::stop_source cancelled_source;
+    cancelled_source.request_stop();
+
+    for (const auto& config : futures_configs) {
+        BinanceOmsClient client("canary-api-key", "canary-api-secret", config);
+
+        const auto place_res = client.place_order(req);
+        const auto cancel_res = client.cancel_order("BTCUSDT", 101);
+        const auto query_res = client.query_order("BTCUSDT", 101);
+        const auto balance_res = client.get_account_balance("USDT");
+        const auto invalid_asset_balance_res = client.get_account_balance("");
+        const auto cancelled_query_res =
+            client.query_order("BTCUSDT", 101, cancelled_source.get_token());
+
+        ASSERT_TRUE(balance_res.has_error());
+        const auto& expected_err = balance_res.error();
+        EXPECT_EQ(expected_err.code, OmsErrorCode::UnsupportedMarket);
+        EXPECT_EQ(expected_err.field, "market_type");
+        EXPECT_EQ(expected_err.attempts, 0u);
+        EXPECT_FALSE(expected_err.http_status.has_value());
+        EXPECT_FALSE(expected_err.exchange_code.has_value());
+        EXPECT_FALSE(expected_err.http_category.has_value());
+        EXPECT_FALSE(expected_err.retry_after.has_value());
+        EXPECT_FALSE(expected_err.rate_limit.has_value());
+        EXPECT_NE(expected_err.message.find("UsdMFutures"), std::string::npos);
+        EXPECT_EQ(expected_err.message.find("canary-api-key"), std::string::npos);
+        EXPECT_EQ(expected_err.message.find("canary-api-secret"), std::string::npos);
+
+        ASSERT_TRUE(invalid_asset_balance_res.has_error());
+        EXPECT_EQ(invalid_asset_balance_res.error(), expected_err);
+
+        for (const auto& res : {place_res, cancel_res, query_res, cancelled_query_res}) {
+            EXPECT_FALSE(res.success);
+            EXPECT_EQ(res.order_id, 0);
+            EXPECT_TRUE(res.status.empty());
+            EXPECT_DOUBLE_EQ(res.executed_qty, 0.0);
+            ASSERT_TRUE(res.error.has_value());
+            EXPECT_EQ(*res.error, expected_err);
+            EXPECT_EQ(res.raw_response, expected_err.message);
         }
     }
 }

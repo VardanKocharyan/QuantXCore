@@ -82,6 +82,11 @@ RiskEngine::process_signal(const alpha::Signal& signal, double account_risk_pct)
     return {RiskCheckResult::REJECTED_INVALID_SIGNAL, std::nullopt};
   }
 
+  // Defense-in-depth: never size or approve orders against non-finite or negative capital.
+  if (!std::isfinite(state_.balance) || state_.balance < 0.0) {
+    return {RiskCheckResult::REJECTED_MAX_POSITION_SIZE, std::nullopt};
+  }
+
   // 1. HARD RULE: Max 1 active position per symbol
   if (active_positions_.find(signal.symbol) != active_positions_.end()) {
     return {RiskCheckResult::REJECTED_MAX_OPEN_POSITIONS, std::nullopt};
@@ -257,12 +262,17 @@ std::optional<OrderRequest> RiskEngine::on_tick(const std::string& symbol, doubl
   return std::nullopt;
 }
 
-void RiskEngine::update_balance(double new_balance) {
+bool RiskEngine::update_balance(double new_balance) {
+  if (!std::isfinite(new_balance) || new_balance < 0.0) {
+    return false;
+  }
+  const double normalized = (new_balance == 0.0) ? 0.0 : new_balance;
   std::lock_guard<std::mutex> lock(mutex_);
-  state_.balance = new_balance;
+  state_.balance = normalized;
   if (state_.balance > state_.peak_balance) {
     state_.peak_balance = state_.balance;
   }
+  return true;
 }
 
 void RiskEngine::reset_daily_start_balance() {
@@ -292,15 +302,20 @@ RiskLimits RiskEngine::limits() const {
   return limits_;
 }
 
-void RiskEngine::reset(double initial_balance) {
+bool RiskEngine::reset(double initial_balance) {
+  if (!std::isfinite(initial_balance) || initial_balance < 0.0) {
+    return false;
+  }
+  const double normalized = (initial_balance == 0.0) ? 0.0 : initial_balance;
   std::lock_guard<std::mutex> lock(mutex_);
-  state_.balance = initial_balance;
-  state_.peak_balance = initial_balance;
-  state_.daily_start_balance = initial_balance;
+  state_.balance = normalized;
+  state_.peak_balance = normalized;
+  state_.daily_start_balance = normalized;
   state_.open_positions_count = 0;
   active_positions_.clear();
   symbol_cooldowns_.clear();
   available_tokens_ = static_cast<double>(limits_.max_orders_per_second);
+  return true;
 }
 
 bool RiskEngine::has_position(const std::string& symbol) const {

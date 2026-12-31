@@ -31,11 +31,13 @@ class RiskEngine {
   void mark_symbol_cooldown(const std::string& symbol, std::uint64_t timestamp_ms);
 
   bool validate_fee(double fee_pct) const;
-  void update_balance(double new_balance);
+  // Updates account balance only if new_balance is finite and non-negative.
+  // Returns true if applied, false if rejected (preserving prior state).
+  bool update_balance(double new_balance);
   void reset_daily_start_balance();
   void increment_open_positions();
   void decrement_open_positions();
-  void reset(double initial_balance);
+  bool reset(double initial_balance);
 
   [[nodiscard]] double current_drawdown_pct() const;
   [[nodiscard]] double current_daily_loss_pct() const;
