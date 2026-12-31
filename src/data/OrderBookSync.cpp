@@ -110,6 +110,9 @@ SyncResult OrderBookSync::process_depth_event(const DepthEvent& event) {
     }
 
     if (state_ == SyncState::Buffering) {
+        if (!buffer_.empty() && event.final_update_id <= buffer_.back().final_update_id) {
+            return SyncResult::IgnoredStale;
+        }
         if (buffer_.size() >= kMaxBufferSize) {
             return require_recovery(RecoveryReason::BufferOverflow);
         }

@@ -344,10 +344,10 @@ TEST(OrderBookSyncTest, InvalidMatchingSymbolLevelsRequireRecovery) {
 TEST(OrderBookSyncTest, BufferOverflowLatchesRecoveryUntilExplicitReset) {
     OrderBook book;
     OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
-    for (std::size_t i = 0; i < 5000; ++i) {
-        EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 1, 1)), SyncResult::Buffered);
+    for (std::uint64_t i = 1; i <= 5000; ++i) {
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", i, i)), SyncResult::Buffered);
     }
-    EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 1, 1)), SyncResult::RecoveryRequired);
+    EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 5001, 5001)), SyncResult::RecoveryRequired);
     EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
     EXPECT_EQ(sync.recovery_reason(), RecoveryReason::BufferOverflow);
 
@@ -1022,16 +1022,16 @@ TEST(OrderBookSyncTest, SpotReplayHandlesStaleDuplicatesSingleUpdatesAndPacketBo
     // Idle-connect single-update bridge at U == u == L + 1 = 101.
     ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 101, 101, {{101.0, 3.0}})),
               SyncResult::Buffered);
-    // Exact duplicate of 101 (must be ignored, not overwriting 101.0 -> 99.0).
+    // Exact duplicate of 101 (must be ignored during Buffering, not overwriting 101.0 -> 99.0).
     ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 101, 101, {{101.0, 99.0}})),
-              SyncResult::Buffered);
+              SyncResult::IgnoredStale);
     // Contiguous packet boundary U == prev + 1 = 102..104, deleting snapshot ask 102.0.
     ASSERT_EQ(sync.process_depth_event(
                   event("BTCUSDT", 102, 104, {}, {{102.0, 0.0}, {103.0, 4.0}})),
               SyncResult::Buffered);
-    // Older stale event arriving after 104 (must be ignored).
+    // Older stale event arriving after 104 (must be ignored during Buffering).
     ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 102, 103, {{101.0, 88.0}})),
-              SyncResult::Buffered);
+              SyncResult::IgnoredStale);
     // Overlapping newer packet 103..106.
     ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 103, 106, {{101.5, 2.0}})),
               SyncResult::Buffered);
@@ -1300,12 +1300,12 @@ TEST(OrderBookSyncTest, FuturesHandlesStaleAndDuplicateEventsDuringReplayAndLive
     // Bridge event.
     ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 98, 105, {{101.0, 3.0}}, {}, 95)),
               SyncResult::Buffered);
-    // Duplicate of bridge event (must be skipped, not overwriting 101.0).
+    // Duplicate of bridge event (must be ignored during Buffering, not overwriting 101.0).
     ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 98, 105, {{101.0, 99.0}}, {}, 95)),
-              SyncResult::Buffered);
-    // Older stale event arriving during replay (must be skipped).
+              SyncResult::IgnoredStale);
+    // Older stale event arriving during Buffering (must be ignored).
     ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 96, 97, {{51.0, 9.0}}, {}, 95)),
-              SyncResult::Buffered);
+              SyncResult::IgnoredStale);
     // Valid next event chained to 105.
     ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 120, 125, {{101.5, 4.0}}, {}, 105)),
               SyncResult::Buffered);
@@ -1349,6 +1349,295 @@ TEST(OrderBookSyncTest, FuturesReplayPuMismatchAboveOrBelowPublishesNothingAndLa
         EXPECT_EQ(sync.last_applied_update_id(), 0u);
         EXPECT_EQ(book.bid_level_count(), 0u);
         EXPECT_EQ(book.ask_level_count(), 0u);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Buffering monotonicity and stale/duplicate filtering (MD-05 Task 1)
+// ---------------------------------------------------------------------
+
+TEST(OrderBookSyncTest, BufferingIgnoresExactDuplicateWithDifferentPayloadAndKeepsOriginal) {
+    for (const auto market : {MarketType::Spot, MarketType::UsdMFutures}) {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", market, book);
+        const auto pu =
+            (market == MarketType::UsdMFutures) ? std::optional<std::uint64_t>{99} : std::nullopt;
+
+        ASSERT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 100, 102, {{101.0, 3.0}}, {}, pu)),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 100, 102, {{101.0, 99.0}}, {{102.5, 50.0}}, pu)),
+                  SyncResult::IgnoredStale);
+        EXPECT_EQ(sync.state(), SyncState::Buffering);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::None);
+
+        EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::Applied);
+        EXPECT_EQ(sync.last_applied_update_id(), 102u);
+        EXPECT_EQ(*book.get_best_bid(), (PriceLevel{101.0, 3.0}));
+        EXPECT_EQ(book.ask_level_count(), 1u);
+        EXPECT_EQ(*book.get_best_ask(), (PriceLevel{102.0, 2.0}));
+    }
+}
+
+TEST(OrderBookSyncTest, BufferingIgnoresOlderOutOfOrderEventsWithoutMutatingBuffer) {
+    for (const auto market : {MarketType::Spot, MarketType::UsdMFutures}) {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", market, book);
+        const auto pu_main =
+            (market == MarketType::UsdMFutures) ? std::optional<std::uint64_t>{99} : std::nullopt;
+        const auto pu_old1 =
+            (market == MarketType::UsdMFutures) ? std::optional<std::uint64_t>{89} : std::nullopt;
+        const auto pu_old2 =
+            (market == MarketType::UsdMFutures) ? std::optional<std::uint64_t>{97} : std::nullopt;
+
+        ASSERT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 100, 105, {{101.0, 2.0}}, {}, pu_main)),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 90, 95, {{101.5, 9.0}}, {}, pu_old1)),
+                  SyncResult::IgnoredStale);
+        EXPECT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 98, 104, {{101.8, 9.0}}, {}, pu_old2)),
+                  SyncResult::IgnoredStale);
+        EXPECT_EQ(sync.state(), SyncState::Buffering);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::None);
+
+        EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::Applied);
+        EXPECT_EQ(sync.last_applied_update_id(), 105u);
+        EXPECT_EQ(*book.get_best_bid(), (PriceLevel{101.0, 2.0}));
+        EXPECT_EQ(book.bid_level_count(), 2u);
+    }
+}
+
+TEST(OrderBookSyncTest, BufferingIgnoresEqualFinalUpdateIdWithDifferentFirstUpdateId) {
+    for (const auto market : {MarketType::Spot, MarketType::UsdMFutures}) {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", market, book);
+        const auto pu_for = [&](std::uint64_t first) -> std::optional<std::uint64_t> {
+            return (market == MarketType::UsdMFutures)
+                       ? std::optional<std::uint64_t>{first - 1}
+                       : std::nullopt;
+        };
+
+        ASSERT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 100, 105, {{101.0, 2.0}}, {}, pu_for(100))),
+                  SyncResult::Buffered);
+        // Smaller U, equal u.
+        EXPECT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 98, 105, {{101.0, 77.0}}, {}, pu_for(98))),
+                  SyncResult::IgnoredStale);
+        // Larger U, equal u.
+        EXPECT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 102, 105, {{101.0, 88.0}}, {}, pu_for(102))),
+                  SyncResult::IgnoredStale);
+        // Single-update U == u.
+        EXPECT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 105, 105, {{101.0, 99.0}}, {}, pu_for(105))),
+                  SyncResult::IgnoredStale);
+
+        EXPECT_EQ(sync.state(), SyncState::Buffering);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::Applied);
+        EXPECT_EQ(sync.last_applied_update_id(), 105u);
+        EXPECT_EQ(*book.get_best_bid(), (PriceLevel{101.0, 2.0}));
+    }
+}
+
+TEST(OrderBookSyncTest, BufferingStructuralValidationTakesPrecedenceOverStaleFiltering) {
+    for (const auto market : {MarketType::Spot, MarketType::UsdMFutures}) {
+        const auto pu_for = [&](std::uint64_t first) -> std::optional<std::uint64_t> {
+            return (market == MarketType::UsdMFutures)
+                       ? std::optional<std::uint64_t>{first - 1}
+                       : std::nullopt;
+        };
+
+        // 1. Negative quantity on stale event (u <= buffer_.back().u).
+        {
+            OrderBook book;
+            OrderBookSync sync("BTCUSDT", market, book);
+            ASSERT_EQ(sync.process_depth_event(
+                          event("BTCUSDT", 100, 105, {}, {}, pu_for(100))),
+                      SyncResult::Buffered);
+            EXPECT_EQ(sync.process_depth_event(
+                          event("BTCUSDT", 98, 102, {{100.0, -1.0}}, {}, pu_for(98))),
+                      SyncResult::RecoveryRequired);
+            EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
+            EXPECT_EQ(sync.recovery_reason(), RecoveryReason::InvalidEvent);
+        }
+
+        // 2. Reversed range (U > u) on stale event (u <= buffer_.back().u).
+        {
+            OrderBook book;
+            OrderBookSync sync("BTCUSDT", market, book);
+            ASSERT_EQ(sync.process_depth_event(
+                          event("BTCUSDT", 100, 105, {}, {}, pu_for(100))),
+                      SyncResult::Buffered);
+            EXPECT_EQ(sync.process_depth_event(
+                          event("BTCUSDT", 104, 102, {}, {}, pu_for(104))),
+                      SyncResult::RecoveryRequired);
+            EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
+            EXPECT_EQ(sync.recovery_reason(), RecoveryReason::InvalidEvent);
+        }
+
+        // 3. Wrong event_type on stale event (u <= buffer_.back().u).
+        {
+            OrderBook book;
+            OrderBookSync sync("BTCUSDT", market, book);
+            ASSERT_EQ(sync.process_depth_event(
+                          event("BTCUSDT", 100, 105, {}, {}, pu_for(100))),
+                      SyncResult::Buffered);
+            auto bad_type = event("BTCUSDT", 100, 105, {}, {}, pu_for(100));
+            bad_type.event_type = "aggTrade";
+            EXPECT_EQ(sync.process_depth_event(bad_type), SyncResult::RecoveryRequired);
+            EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
+            EXPECT_EQ(sync.recovery_reason(), RecoveryReason::InvalidEvent);
+        }
+    }
+}
+
+TEST(OrderBookSyncTest, BufferingFuturesPuValidationTakesPrecedenceOverStaleFiltering) {
+    // Missing pu on stale event during Buffering -> MissingPreviousUpdateId.
+    {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::UsdMFutures, book);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 100, 105, {}, {}, 99)),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 98, 102)),
+                  SyncResult::RecoveryRequired);
+        EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::MissingPreviousUpdateId);
+    }
+
+    // pu == U and pu > U on stale event during Buffering -> InvalidEvent.
+    for (const std::uint64_t bad_pu : {100u, 101u}) {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::UsdMFutures, book);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 100, 105, {}, {}, 99)),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 100, 105, {}, {}, bad_pu)),
+                  SyncResult::RecoveryRequired);
+        EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::InvalidEvent);
+    }
+}
+
+TEST(OrderBookSyncTest, BufferingAcceptsValidOverlappingEventsWithStrictlyIncreasingFinalUpdateId) {
+    // Spot: overlapping events with strictly increasing u buffer and replay cleanly.
+    {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::Spot, book);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 100, 103, {{101.0, 2.0}})),
+                  SyncResult::Buffered);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 102, 106, {{101.5, 3.0}})),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::Applied);
+        EXPECT_EQ(sync.state(), SyncState::InSync);
+        EXPECT_EQ(sync.last_applied_update_id(), 106u);
+        const auto bids = book.get_bids(10);
+        ASSERT_EQ(bids.size(), 3u);
+        EXPECT_EQ(bids[0], (PriceLevel{101.5, 3.0}));
+        EXPECT_EQ(bids[1], (PriceLevel{101.0, 2.0}));
+        EXPECT_EQ(bids[2], (PriceLevel{100.0, 1.0}));
+    }
+
+    // Futures: overlapping pre-snapshot events buffer; later event bridges cleanly at L=102.
+    {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::UsdMFutures, book);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 95, 100, {{50.0, 1.0}}, {}, 94)),
+                  SyncResult::Buffered);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 98, 105, {{101.0, 3.0}}, {}, 97)),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(102)), SyncResult::Applied);
+        EXPECT_EQ(sync.state(), SyncState::InSync);
+        EXPECT_EQ(sync.last_applied_update_id(), 105u);
+        EXPECT_EQ(*book.get_best_bid(), (PriceLevel{101.0, 3.0}));
+        EXPECT_EQ(book.bid_level_count(), 2u);
+    }
+
+    // Futures: overlapping post-bridge event buffers without pre-snapshot sequencing checks,
+    // and replay enforces pu == previous u.
+    {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", MarketType::UsdMFutures, book);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 98, 105, {{101.0, 2.0}}, {}, 97)),
+                  SyncResult::Buffered);
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 103, 108, {{101.5, 3.0}}, {}, 102)),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::RecoveryRequired);
+        EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::PreviousUpdateIdMismatch);
+        EXPECT_EQ(book.bid_level_count(), 0u);
+    }
+}
+
+TEST(OrderBookSyncTest, BufferingStaleAndDuplicateEventsDoNotConsumeCapacityOrTriggerOverflow) {
+    for (const auto market : {MarketType::Spot, MarketType::UsdMFutures}) {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", market, book);
+        const auto pu_for = [&](std::uint64_t first) -> std::optional<std::uint64_t> {
+            return (market == MarketType::UsdMFutures)
+                       ? std::optional<std::uint64_t>{first - 1}
+                       : std::nullopt;
+        };
+
+        // Flood > 5,000 exact duplicates of a single buffered event: must never overflow.
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 10, 10, {}, {}, pu_for(10))),
+                  SyncResult::Buffered);
+        for (int i = 0; i < 5500; ++i) {
+            ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 10, 10, {}, {}, pu_for(10))),
+                      SyncResult::IgnoredStale);
+        }
+        EXPECT_EQ(sync.state(), SyncState::Buffering);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::None);
+
+        // Fill remaining 4,999 buffer slots to reach full capacity (kMaxBufferSize == 5000).
+        for (std::uint64_t id = 11; id <= 5009; ++id) {
+            ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", id, id, {}, {}, pu_for(id))),
+                      SyncResult::Buffered);
+        }
+
+        // At full capacity, duplicate and older stale events still return IgnoredStale.
+        EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 5009, 5009, {}, {}, pu_for(5009))),
+                  SyncResult::IgnoredStale);
+        EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 100, 100, {}, {}, pu_for(100))),
+                  SyncResult::IgnoredStale);
+        EXPECT_EQ(sync.state(), SyncState::Buffering);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::None);
+
+        // The 5,001st strictly newer event triggers genuine BufferOverflow.
+        EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 5010, 5010, {}, {}, pu_for(5010))),
+                  SyncResult::RecoveryRequired);
+        EXPECT_EQ(sync.state(), SyncState::RecoveryRequired);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::BufferOverflow);
+    }
+}
+
+TEST(OrderBookSyncTest, ResetClearsBufferingMonotonicityHistory) {
+    for (const auto market : {MarketType::Spot, MarketType::UsdMFutures}) {
+        OrderBook book;
+        OrderBookSync sync("BTCUSDT", market, book);
+        const auto pu_high =
+            (market == MarketType::UsdMFutures) ? std::optional<std::uint64_t>{499} : std::nullopt;
+        const auto pu_low =
+            (market == MarketType::UsdMFutures) ? std::optional<std::uint64_t>{99} : std::nullopt;
+
+        ASSERT_EQ(sync.process_depth_event(event("BTCUSDT", 500, 510, {}, {}, pu_high)),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.process_depth_event(event("BTCUSDT", 100, 105, {}, {}, pu_low)),
+                  SyncResult::IgnoredStale);
+
+        sync.reset();
+        EXPECT_EQ(sync.state(), SyncState::Buffering);
+        EXPECT_EQ(sync.recovery_reason(), RecoveryReason::None);
+
+        EXPECT_EQ(sync.process_depth_event(
+                      event("BTCUSDT", 100, 105, {{101.0, 4.0}}, {}, pu_low)),
+                  SyncResult::Buffered);
+        EXPECT_EQ(sync.apply_snapshot(snapshot(100)), SyncResult::Applied);
+        EXPECT_EQ(sync.state(), SyncState::InSync);
+        EXPECT_EQ(sync.last_applied_update_id(), 105u);
+        EXPECT_EQ(*book.get_best_bid(), (PriceLevel{101.0, 4.0}));
     }
 }
 
@@ -1450,6 +1739,9 @@ public:
         }
 
         if (state_ == SyncState::Buffering) {
+            if (!buffer_.empty() && ev.final_update_id <= buffer_.back().final_update_id) {
+                return SyncResult::IgnoredStale;
+            }
             if (buffer_.size() >= 5000u) {
                 return enter_recovery(RecoveryReason::BufferOverflow);
             }
@@ -1544,6 +1836,9 @@ public:
         EXPECT_EQ(sync.is_in_sync(), state_ == SyncState::InSync) << ctx;
         EXPECT_EQ(sync.recovery_reason(), reason_) << ctx;
         EXPECT_EQ(sync.last_applied_update_id(), last_id_) << ctx;
+        for (std::size_t i = 1; i < buffer_.size(); ++i) {
+            EXPECT_GT(buffer_[i].final_update_id, buffer_[i - 1].final_update_id) << ctx;
+        }
         book_.expect_matches(book, ctx);
     }
 
