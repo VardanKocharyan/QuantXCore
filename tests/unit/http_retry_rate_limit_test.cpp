@@ -2116,4 +2116,225 @@ TEST_F(OfflineTlsRetryFixture,
     }
 }
 
+TEST_F(OfflineTlsRetryFixture,
+       OmsQueuedDnsJobsAbortedMidFlightByResolverShutdownFailFastWithoutRetry) {
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+
+    HttpRetryPolicy policy;
+    policy.max_retries = 3;
+    policy.base_backoff = 500ms;
+    policy.max_backoff = 2000ms;
+    policy.max_retry_after = 5000ms;
+    policy.jitter_ratio = 0.0;
+
+    const HttpTimeoutConfig timeouts{5000ms, 500ms, 500ms, 500ms, 500ms, 500ms};
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_worker = false;
+    std::promise<void> worker_entered;
+    auto worker_entered_future = worker_entered.get_future();
+
+    auto resolver = std::make_shared<QuantXCore::utils::DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/8,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            worker_entered.set_value();
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, 10s, [&] { return release_worker; });
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    asio::io_context blocker_ioc;
+    auto blocker_job = resolver->submit(
+        blocker_ioc,
+        "blocker-oms.invalid",
+        "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(blocker_job, nullptr);
+    ASSERT_EQ(worker_entered_future.wait_for(2s), std::future_status::ready);
+
+    quantxcore::execution::detail::OmsClientConnectionOverride oms_ov;
+    oms_ov.connect_host = "queued-abort-oms.invalid";
+    oms_ov.connect_port = "443";
+    oms_ov.tls_server_host = "api.binance.com";
+    oms_ov.ca_bundle_path = ca_file_->path;
+    oms_ov.use_system_ca = false;
+    oms_ov.timeouts = timeouts;
+    oms_ov.retry_policy = policy;
+    oms_ov.custom_dns_resolver = resolver;
+    auto oms_client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "test-api-key",
+        "test-api-secret",
+        TradingConfig{MarketType::Spot, Environment::Production},
+        std::move(oms_ov));
+
+    std::optional<OmsError> balance_err;
+    std::chrono::steady_clock::duration balance_elapsed{};
+    std::thread balance_thread([&] {
+        const auto start = std::chrono::steady_clock::now();
+        const auto res = oms_client->get_account_balance("USDT");
+        balance_elapsed = std::chrono::steady_clock::now() - start;
+        if (res.has_error()) {
+            balance_err = res.error();
+        }
+    });
+
+    std::optional<OmsError> query_err;
+    std::chrono::steady_clock::duration query_elapsed{};
+    std::thread query_thread([&] {
+        const auto start = std::chrono::steady_clock::now();
+        const auto res = oms_client->query_order("BTCUSDT", 42);
+        query_elapsed = std::chrono::steady_clock::now() - start;
+        if (res.error.has_value()) {
+            query_err = *res.error;
+        }
+    });
+
+    const auto wait_deadline = std::chrono::steady_clock::now() + 3000ms;
+    while (dns_resolver_pending_queue_size_for_test(*resolver) < 2U &&
+           std::chrono::steady_clock::now() < wait_deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 2U);
+
+    std::thread shutdown_thread([&] { resolver->shutdown(); });
+
+    balance_thread.join();
+    query_thread.join();
+
+    ASSERT_TRUE(balance_err.has_value());
+    EXPECT_EQ(balance_err->code, OmsErrorCode::CancelledError);
+    EXPECT_EQ(balance_err->attempts, 1U);
+    EXPECT_LT(balance_elapsed, 400ms);
+
+    ASSERT_TRUE(query_err.has_value());
+    EXPECT_EQ(query_err->code, OmsErrorCode::CancelledError);
+    EXPECT_EQ(query_err->attempts, 1U);
+    EXPECT_LT(query_elapsed, 400ms);
+
+    blocker_job->abandon();
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        release_worker = true;
+    }
+    cv.notify_all();
+    shutdown_thread.join();
+}
+
+TEST_F(OfflineTlsRetryFixture,
+       GenericOperationCanceledFromCustomDnsResolverClassifiesAsNonRetryableCancelledError) {
+    HttpRetryPolicy policy;
+    policy.max_retries = 3;
+    policy.base_backoff = 500ms;
+    policy.max_backoff = 2000ms;
+    policy.max_retry_after = 5000ms;
+    policy.jitter_ratio = 0.0;
+
+    const HttpTimeoutConfig timeouts{5000ms, 500ms, 500ms, 500ms, 500ms, 500ms};
+
+    auto generic_cancel_resolver = std::make_shared<QuantXCore::utils::DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            return boost::system::errc::make_error_code(
+                boost::system::errc::operation_canceled);
+        });
+
+    // 1. Direct execute_https_with_retry()
+    {
+        ssl::context ssl_ctx(ssl::context::tls_client);
+        std::uint32_t factory_calls = 0;
+
+        const auto start = std::chrono::steady_clock::now();
+        const auto outcome = QuantXCore::utils::execute_https_with_retry(
+            ssl_ctx,
+            [&]() {
+                ++factory_calls;
+                HttpsRequest req;
+                req.method = http::verb::get;
+                req.connect_host = "generic-cancel.invalid";
+                req.connect_port = "443";
+                req.tls_host = "api.binance.com";
+                req.host_header = "api.binance.com";
+                req.target = "/api/v3/depth?symbol=BTCUSDT&limit=10";
+                req.timeouts = timeouts;
+                return req;
+            },
+            policy,
+            /*retry_eligible=*/true,
+            std::stop_token{},
+            /*registry=*/nullptr,
+            generic_cancel_resolver.get());
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        ASSERT_TRUE(std::holds_alternative<HttpsError>(outcome.result));
+        const auto& err = std::get<HttpsError>(outcome.result);
+        EXPECT_EQ(err.code, HttpsErrorCode::CancelledError);
+        EXPECT_EQ(err.phase, HttpRequestPhase::DnsResolve);
+        EXPECT_EQ(outcome.attempts, 1U);
+        EXPECT_EQ(factory_calls, 1U);
+        EXPECT_LT(elapsed, 350ms);
+    }
+
+    // 2. BinanceRestClient
+    {
+        quantxcore::data::detail::RestClientConnectionOverride rest_ov;
+        rest_ov.connect_host = "generic-cancel-rest.invalid";
+        rest_ov.connect_port = "443";
+        rest_ov.tls_server_host = "api.binance.com";
+        rest_ov.ca_bundle_path = ca_file_->path;
+        rest_ov.use_system_ca = false;
+        rest_ov.timeouts = timeouts;
+        rest_ov.retry_policy = policy;
+        rest_ov.custom_dns_resolver = generic_cancel_resolver;
+        auto rest_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            TradingConfig{MarketType::Spot, Environment::Production}, std::move(rest_ov));
+
+        const auto start = std::chrono::steady_clock::now();
+        const auto res = rest_client->fetch_order_book_snapshot("BTCUSDT", 10);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        ASSERT_TRUE(res.has_error());
+        EXPECT_EQ(res.error().code, RestErrorCode::CancelledError);
+        EXPECT_EQ(res.error().attempts, 1U);
+        EXPECT_LT(elapsed, 350ms);
+    }
+
+    // 3. BinanceOmsClient (get_account_balance + query_order)
+    {
+        quantxcore::execution::detail::OmsClientConnectionOverride oms_ov;
+        oms_ov.connect_host = "generic-cancel-oms.invalid";
+        oms_ov.connect_port = "443";
+        oms_ov.tls_server_host = "api.binance.com";
+        oms_ov.ca_bundle_path = ca_file_->path;
+        oms_ov.use_system_ca = false;
+        oms_ov.timeouts = timeouts;
+        oms_ov.retry_policy = policy;
+        oms_ov.custom_dns_resolver = generic_cancel_resolver;
+        auto oms_client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+            "test-api-key",
+            "test-api-secret",
+            TradingConfig{MarketType::Spot, Environment::Production},
+            std::move(oms_ov));
+
+        const auto bal_start = std::chrono::steady_clock::now();
+        const auto bal_res = oms_client->get_account_balance("USDT");
+        const auto bal_elapsed = std::chrono::steady_clock::now() - bal_start;
+        ASSERT_TRUE(bal_res.has_error());
+        EXPECT_EQ(bal_res.error().code, OmsErrorCode::CancelledError);
+        EXPECT_EQ(bal_res.error().attempts, 1U);
+        EXPECT_LT(bal_elapsed, 350ms);
+
+        const auto query_start = std::chrono::steady_clock::now();
+        const auto query_res = oms_client->query_order("BTCUSDT", 42);
+        const auto query_elapsed = std::chrono::steady_clock::now() - query_start;
+        EXPECT_FALSE(query_res.success);
+        ASSERT_TRUE(query_res.error.has_value());
+        EXPECT_EQ(query_res.error->code, OmsErrorCode::CancelledError);
+        EXPECT_EQ(query_res.error->attempts, 1U);
+        EXPECT_LT(query_elapsed, 350ms);
+    }
+}
+
 } // namespace

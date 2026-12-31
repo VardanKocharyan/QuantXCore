@@ -3702,4 +3702,746 @@ TEST_F(HttpTimeoutCancellationFixture,
     }
 }
 
+template <typename Predicate>
+bool wait_for_condition(Predicate&& pred, std::chrono::milliseconds timeout = 3000ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+TEST(DnsResolverServiceQueueSemanticsTest, AbandonImmediatelyReclaimsPendingQueueCapacity) {
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_worker = false;
+    std::promise<void> worker_entered;
+    auto worker_entered_future = worker_entered.get_future();
+
+    auto resolver = std::make_shared<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/2,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            worker_entered.set_value();
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, 10s, [&] { return release_worker; });
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    struct ReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& release;
+        ~ReleaseGuard() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } release_guard{mu, cv, release_worker};
+
+    asio::io_context ioc;
+    auto blocker_job = resolver->submit(
+        ioc, "blocker.invalid", "443", [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(blocker_job, nullptr);
+    ASSERT_EQ(worker_entered_future.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+
+    // Fill the 2 pending queue slots.
+    auto job1 = resolver->submit(
+        ioc, "queued1.invalid", "443", [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    auto job2 = resolver->submit(
+        ioc, "queued2.invalid", "443", [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(job1, nullptr);
+    ASSERT_NE(job2, nullptr);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 2U);
+
+    // 3rd submit must be rejected immediately with try_again.
+    boost::system::error_code rejected_ec;
+    bool rejected_called = false;
+    asio::io_context rejected_ioc;
+    auto rejected_job = resolver->submit(
+        rejected_ioc,
+        "overflow.invalid",
+        "443",
+        [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+            rejected_called = true;
+            rejected_ec = ec;
+        });
+    EXPECT_EQ(rejected_job, nullptr);
+    rejected_ioc.run();
+    EXPECT_TRUE(rejected_called);
+    EXPECT_EQ(rejected_ec, boost::asio::error::try_again);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 2U);
+
+    // Abandoning 1 queued job immediately drops pending queue size to 1 and frees a slot.
+    job1->abandon();
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 1U);
+
+    auto job3 = resolver->submit(
+        ioc, "queued3.invalid", "443", [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(job3, nullptr);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 2U);
+
+    // Abandoning both remaining queued jobs immediately drops pending queue size to 0.
+    job2->abandon();
+    job3->abandon();
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+
+    // Two new submits now succeed immediately.
+    auto job4 = resolver->submit(
+        ioc, "queued4.invalid", "443", [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    auto job5 = resolver->submit(
+        ioc, "queued5.invalid", "443", [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(job4, nullptr);
+    ASSERT_NE(job5, nullptr);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 2U);
+
+    job4->abandon();
+    job5->abandon();
+    blocker_job->abandon();
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       EndToEndRestAndOmsDnsTimeoutAndCancellationReclaimQueueCapacity) {
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+
+    ControllableTlsServer rest_server(
+        spot_leaf_, {{ConnectionScript::RespondOk, kValidDepthSnapshotJson}});
+    ControllableTlsServer oms_server(
+        spot_leaf_, {{ConnectionScript::RespondOk, kValidBalanceJson}});
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_blocker = false;
+    std::promise<void> blocker_entered;
+    auto blocker_entered_future = blocker_entered.get_future();
+
+    auto resolver = std::make_shared<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/2,
+        [&](const std::string& host,
+            const std::string& port,
+            std::vector<tcp::endpoint>& out_endpoints) {
+            if (host == "blocker.invalid") {
+                blocker_entered.set_value();
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait_for(lock, 10s, [&] { return release_blocker; });
+                return boost::system::error_code(boost::asio::error::host_not_found);
+            }
+            const auto port_num = static_cast<std::uint16_t>(std::stoul(port));
+            out_endpoints.push_back(tcp::endpoint(asio::ip::make_address("127.0.0.1"), port_num));
+            return boost::system::error_code{};
+        });
+
+    struct ReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& release;
+        ~ReleaseGuard() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } release_guard{mu, cv, release_blocker};
+
+    asio::io_context blocker_ioc;
+    auto blocker_job = resolver->submit(
+        blocker_ioc,
+        "blocker.invalid",
+        "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(blocker_job, nullptr);
+    ASSERT_EQ(blocker_entered_future.wait_for(2s), std::future_status::ready);
+
+    // 1. Saturate queue with 1 REST + 1 OMS request that time out on dns_timeout.
+    {
+        const HttpTimeoutConfig short_dns{50ms, 500ms, 500ms, 500ms, 500ms, 500ms};
+
+        quantxcore::data::detail::RestClientConnectionOverride rest_opts;
+        rest_opts.connect_host = "rest-timeout.invalid";
+        rest_opts.connect_port = std::to_string(rest_server.port());
+        rest_opts.ca_bundle_path = ca_path_;
+        rest_opts.use_system_ca = false;
+        rest_opts.timeouts = short_dns;
+        rest_opts.custom_dns_resolver = resolver;
+        auto rest_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            TradingConfig{MarketType::Spot, Environment::SpotTestnet}, std::move(rest_opts));
+
+        quantxcore::execution::detail::OmsClientConnectionOverride oms_opts;
+        oms_opts.connect_host = "oms-timeout.invalid";
+        oms_opts.connect_port = std::to_string(oms_server.port());
+        oms_opts.ca_bundle_path = ca_path_;
+        oms_opts.use_system_ca = false;
+        oms_opts.timeouts = short_dns;
+        oms_opts.custom_dns_resolver = resolver;
+        auto oms_client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+            "test_api_key",
+            "test_api_secret",
+            TradingConfig{MarketType::Spot, Environment::SpotTestnet},
+            std::move(oms_opts));
+
+        std::optional<RestErrorCode> rest_code;
+        std::optional<OmsErrorCode> oms_code;
+        std::thread t_rest([&] {
+            const auto res = rest_client->fetch_order_book_snapshot("BTCUSDT", 10);
+            if (res.has_error()) rest_code = res.error().code;
+        });
+        std::thread t_oms([&] {
+            const auto res = oms_client->get_account_balance("USDT");
+            if (res.has_error()) oms_code = res.error().code;
+        });
+
+        t_rest.join();
+        t_oms.join();
+
+        ASSERT_TRUE(rest_code.has_value());
+        EXPECT_EQ(*rest_code, RestErrorCode::TimeoutError);
+        ASSERT_TRUE(oms_code.has_value());
+        EXPECT_EQ(*oms_code, OmsErrorCode::TimeoutError);
+        EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+    }
+
+    // 2. Saturate queue again with 1 REST (stop_token) + 1 OMS (cancel_all()) cancellation.
+    {
+        const HttpTimeoutConfig long_dns{5000ms, 500ms, 500ms, 500ms, 500ms, 500ms};
+
+        quantxcore::data::detail::RestClientConnectionOverride rest_opts;
+        rest_opts.connect_host = "rest-cancel.invalid";
+        rest_opts.connect_port = std::to_string(rest_server.port());
+        rest_opts.ca_bundle_path = ca_path_;
+        rest_opts.use_system_ca = false;
+        rest_opts.timeouts = long_dns;
+        rest_opts.custom_dns_resolver = resolver;
+        auto rest_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            TradingConfig{MarketType::Spot, Environment::SpotTestnet}, std::move(rest_opts));
+
+        quantxcore::execution::detail::OmsClientConnectionOverride oms_opts;
+        oms_opts.connect_host = "oms-cancel.invalid";
+        oms_opts.connect_port = std::to_string(oms_server.port());
+        oms_opts.ca_bundle_path = ca_path_;
+        oms_opts.use_system_ca = false;
+        oms_opts.timeouts = long_dns;
+        oms_opts.custom_dns_resolver = resolver;
+        auto oms_client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+            "test_api_key",
+            "test_api_secret",
+            TradingConfig{MarketType::Spot, Environment::SpotTestnet},
+            std::move(oms_opts));
+
+        std::stop_source stop_src;
+        std::optional<RestErrorCode> rest_code;
+        std::optional<OmsErrorCode> oms_code;
+
+        std::thread t_rest([&] {
+            const auto res =
+                rest_client->fetch_order_book_snapshot("BTCUSDT", 10, stop_src.get_token());
+            if (res.has_error()) rest_code = res.error().code;
+        });
+        std::thread t_oms([&] {
+            const auto res = oms_client->get_account_balance("USDT");
+            if (res.has_error()) oms_code = res.error().code;
+        });
+
+        ASSERT_TRUE(wait_for_condition(
+            [&] { return dns_resolver_pending_queue_size_for_test(*resolver) == 2U; }));
+        stop_src.request_stop();
+        oms_client->cancel_all();
+
+        t_rest.join();
+        t_oms.join();
+
+        ASSERT_TRUE(rest_code.has_value());
+        EXPECT_EQ(*rest_code, RestErrorCode::CancelledError);
+        ASSERT_TRUE(oms_code.has_value());
+        EXPECT_EQ(*oms_code, OmsErrorCode::CancelledError);
+        EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+    }
+
+    // 3. While worker is STILL blocked, enqueue both a subsequent REST and OMS request.
+    //    Neither must fail with try_again/NetworkError; once worker unblocks, both succeed.
+    {
+        const HttpTimeoutConfig long_dns{5000ms, 2000ms, 2000ms, 2000ms, 2000ms, 1000ms};
+
+        quantxcore::data::detail::RestClientConnectionOverride rest_opts;
+        rest_opts.connect_host = "rest-recovery.local";
+        rest_opts.connect_port = std::to_string(rest_server.port());
+        rest_opts.ca_bundle_path = ca_path_;
+        rest_opts.use_system_ca = false;
+        rest_opts.timeouts = long_dns;
+        rest_opts.custom_dns_resolver = resolver;
+        auto rest_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            TradingConfig{MarketType::Spot, Environment::SpotTestnet}, std::move(rest_opts));
+
+        quantxcore::execution::detail::OmsClientConnectionOverride oms_opts;
+        oms_opts.connect_host = "oms-recovery.local";
+        oms_opts.connect_port = std::to_string(oms_server.port());
+        oms_opts.ca_bundle_path = ca_path_;
+        oms_opts.use_system_ca = false;
+        oms_opts.timeouts = long_dns;
+        oms_opts.custom_dns_resolver = resolver;
+        auto oms_client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+            "test_api_key",
+            "test_api_secret",
+            TradingConfig{MarketType::Spot, Environment::SpotTestnet},
+            std::move(oms_opts));
+
+        bool rest_ok = false;
+        bool oms_ok = false;
+        std::thread t_rest([&] {
+            const auto res = rest_client->fetch_order_book_snapshot("BTCUSDT", 10);
+            rest_ok = res.ok() && res.value().last_update_id == 1027024U;
+        });
+        std::thread t_oms([&] {
+            const auto res = oms_client->get_account_balance("USDT");
+            oms_ok = res.ok() && std::abs(res.value() - 1234.56) < 1e-9;
+        });
+
+        ASSERT_TRUE(wait_for_condition(
+            [&] { return dns_resolver_pending_queue_size_for_test(*resolver) == 2U; }));
+
+        blocker_job->abandon();
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            release_blocker = true;
+        }
+        cv.notify_all();
+
+        t_rest.join();
+        t_oms.join();
+
+        EXPECT_TRUE(rest_ok);
+        EXPECT_TRUE(oms_ok);
+        EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+    }
+}
+
+TEST(DnsResolverServiceQueueSemanticsTest, PostDestructionAbandonIsSafeAndIdempotent) {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_worker = false;
+    std::promise<void> worker_entered;
+    auto worker_entered_future = worker_entered.get_future();
+
+    auto resolver = std::make_unique<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            worker_entered.set_value();
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, 10s, [&] { return release_worker; });
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    asio::io_context ioc;
+    auto running_job = resolver->submit(
+        ioc, "running.invalid", "443", [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(running_job, nullptr);
+    ASSERT_EQ(worker_entered_future.wait_for(2s), std::future_status::ready);
+
+    auto queued_job = resolver->submit(
+        ioc, "queued.invalid", "443", [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(queued_job, nullptr);
+
+    // Release worker so ~DnsResolverService() shuts down and joins cleanly.
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        release_worker = true;
+    }
+    cv.notify_all();
+    resolver.reset();
+
+    // Calling abandon() (and duplicate abandon()) after DnsResolverService destruction
+    // must be completely safe because DnsQueueState is held via weak_ptr.
+    running_job->abandon();
+    running_job->abandon();
+    queued_job->abandon();
+    queued_job->abandon();
+    EXPECT_TRUE(running_job->is_abandoned());
+    EXPECT_TRUE(queued_job->is_abandoned());
+
+    ioc.run();
+}
+
+TEST(DnsResolverServiceQueueSemanticsTest,
+     ConcurrentSubmitAbandonWorkerAndShutdownStressLinearizesCleanly) {
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+
+    constexpr int kRounds = 12;
+    constexpr int kSubmitterThreads = 4;
+    constexpr int kJobsPerSubmitter = 16;
+
+    for (int round = 0; round < kRounds; ++round) {
+        auto resolver = std::make_unique<DnsResolverService>(
+            /*worker_count=*/2,
+            /*max_queue_size=*/6,
+            [](const std::string&, const std::string&, std::vector<tcp::endpoint>& out) {
+                std::this_thread::sleep_for(1ms);
+                out.push_back(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 443));
+                return boost::system::error_code{};
+            });
+
+        std::vector<std::unique_ptr<asio::io_context>> iocs;
+        iocs.reserve(kSubmitterThreads * kJobsPerSubmitter);
+        for (int idx = 0; idx < kSubmitterThreads * kJobsPerSubmitter; ++idx) {
+            iocs.push_back(std::make_unique<asio::io_context>());
+        }
+
+        std::mutex jobs_mu;
+        std::vector<std::shared_ptr<QuantXCore::utils::DnsResolveJob>> submitted_jobs;
+        std::atomic<bool> submitters_done{false};
+
+        std::vector<std::thread> submitters;
+        submitters.reserve(kSubmitterThreads);
+
+        for (int t = 0; t < kSubmitterThreads; ++t) {
+            submitters.emplace_back([&, t] {
+                for (int j = 0; j < kJobsPerSubmitter; ++j) {
+                    auto& ioc = *iocs[static_cast<std::size_t>(t * kJobsPerSubmitter + j)];
+                    int cb_count = 0;
+                    boost::system::error_code cb_ec;
+                    auto job = resolver->submit(
+                        ioc,
+                        "stress-" + std::to_string(t) + "-" + std::to_string(j) + ".invalid",
+                        "443",
+                        [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+                            ++cb_count;
+                            cb_ec = ec;
+                        });
+
+                    if (job == nullptr) {
+                        ioc.run();
+                        EXPECT_EQ(cb_count, 1);
+                        EXPECT_TRUE(cb_ec == boost::asio::error::operation_aborted ||
+                                    cb_ec == boost::asio::error::try_again)
+                            << "Unexpected rejection ec: " << cb_ec.message();
+                        continue;
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lock(jobs_mu);
+                        submitted_jobs.push_back(job);
+                    }
+
+                    if ((t + j) % 3 == 0) {
+                        job->abandon();
+                    }
+
+                    ioc.run();
+                    EXPECT_LE(cb_count, 1);
+                    if (cb_count == 0) {
+                        EXPECT_TRUE(job->is_abandoned());
+                    } else {
+                        EXPECT_TRUE(!cb_ec || cb_ec == boost::asio::error::operation_aborted)
+                            << "Unexpected completion ec: " << cb_ec.message();
+                    }
+                }
+            });
+        }
+
+        std::thread abandoner([&] {
+            std::size_t next_idx = 0;
+            while (!submitters_done.load(std::memory_order_acquire)) {
+                std::shared_ptr<QuantXCore::utils::DnsResolveJob> job;
+                {
+                    std::lock_guard<std::mutex> lock(jobs_mu);
+                    if (next_idx < submitted_jobs.size()) {
+                        job = submitted_jobs[next_idx++];
+                    }
+                }
+                if (job) {
+                    job->abandon();
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+
+        std::thread shutdown_thread([&] {
+            std::this_thread::sleep_for(3ms);
+            resolver->shutdown();
+        });
+
+        for (auto& s : submitters) {
+            s.join();
+        }
+        submitters_done.store(true, std::memory_order_release);
+        abandoner.join();
+        shutdown_thread.join();
+
+        EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+        // Second explicit shutdown is idempotent.
+        resolver->shutdown();
+    }
+}
+
+TEST(DnsResolverServiceQueueSemanticsTest, WorkerInitiatedShutdownAndAbandonInteraction) {
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool allow_worker_shutdown = false;
+    std::promise<void> worker_entered;
+    auto worker_entered_future = worker_entered.get_future();
+    std::promise<void> worker_shutdown_done;
+    auto worker_shutdown_done_future = worker_shutdown_done.get_future();
+
+    DnsResolverService* raw_resolver = nullptr;
+    auto resolver = std::make_unique<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            worker_entered.set_value();
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait_for(lock, 10s, [&] { return allow_worker_shutdown; });
+            }
+            // Worker-initiated shutdown: must not self-join deadlock.
+            raw_resolver->shutdown();
+            worker_shutdown_done.set_value();
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+    raw_resolver = resolver.get();
+
+    asio::io_context blocker_ioc;
+    auto blocker_job = resolver->submit(
+        blocker_ioc,
+        "blocker.invalid",
+        "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(blocker_job, nullptr);
+    ASSERT_EQ(worker_entered_future.wait_for(2s), std::future_status::ready);
+
+    asio::io_context abandoned_ioc;
+    bool abandoned_called = false;
+    auto abandoned_job = resolver->submit(
+        abandoned_ioc,
+        "abandoned.invalid",
+        "443",
+        [&](boost::system::error_code, std::vector<tcp::endpoint>) { abandoned_called = true; });
+    ASSERT_NE(abandoned_job, nullptr);
+
+    asio::io_context live_ioc;
+    bool live_called = false;
+    boost::system::error_code live_ec;
+    auto live_job = resolver->submit(
+        live_ioc,
+        "live.invalid",
+        "443",
+        [&](boost::system::error_code ec, std::vector<tcp::endpoint>) {
+            live_called = true;
+            live_ec = ec;
+        });
+    ASSERT_NE(live_job, nullptr);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 2U);
+
+    // Abandon one queued job before worker-initiated shutdown runs.
+    abandoned_job->abandon();
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 1U);
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        allow_worker_shutdown = true;
+    }
+    cv.notify_all();
+    ASSERT_EQ(worker_shutdown_done_future.wait_for(2s), std::future_status::ready);
+
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+
+    abandoned_ioc.run();
+    EXPECT_FALSE(abandoned_called);
+
+    live_ioc.run();
+    EXPECT_TRUE(live_called);
+    EXPECT_EQ(live_ec, boost::asio::error::operation_aborted);
+
+    // Calling abandon() on the already-aborted job afterward is safe.
+    live_job->abandon();
+    blocker_job->abandon();
+
+    // Subsequent external shutdown must still join the worker thread cleanly.
+    resolver->shutdown();
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+}
+
+TEST_F(HttpTimeoutCancellationFixture,
+       ClientDestructionShutdownAndDrainReclaimsQueuedDnsJobsImmediately) {
+    using QuantXCore::utils::detail::dns_resolver_pending_queue_size_for_test;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool release_worker = false;
+    std::promise<void> worker_entered;
+    auto worker_entered_future = worker_entered.get_future();
+
+    auto resolver = std::make_shared<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [&](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            worker_entered.set_value();
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait_for(lock, 10s, [&] { return release_worker; });
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+
+    struct ReleaseGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& release;
+        ~ReleaseGuard() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                release = true;
+            }
+            cv.notify_all();
+        }
+    } release_guard{mu, cv, release_worker};
+
+    asio::io_context blocker_ioc;
+    auto blocker_job = resolver->submit(
+        blocker_ioc,
+        "blocker.invalid",
+        "443",
+        [](boost::system::error_code, std::vector<tcp::endpoint>) {});
+    ASSERT_NE(blocker_job, nullptr);
+    ASSERT_EQ(worker_entered_future.wait_for(2s), std::future_status::ready);
+
+    const HttpTimeoutConfig long_dns{10000ms, 5000ms, 5000ms, 5000ms, 5000ms, 1000ms};
+
+    quantxcore::data::detail::RestClientConnectionOverride rest_opts;
+    rest_opts.connect_host = "queued-rest-drain.invalid";
+    rest_opts.connect_port = "443";
+    rest_opts.ca_bundle_path = ca_path_;
+    rest_opts.use_system_ca = false;
+    rest_opts.timeouts = long_dns;
+    rest_opts.custom_dns_resolver = resolver;
+    auto rest_client = quantxcore::data::detail::make_binance_rest_client_for_test(
+        TradingConfig{MarketType::Spot, Environment::SpotTestnet}, std::move(rest_opts));
+
+    quantxcore::execution::detail::OmsClientConnectionOverride oms_opts;
+    oms_opts.connect_host = "queued-oms-drain.invalid";
+    oms_opts.connect_port = "443";
+    oms_opts.ca_bundle_path = ca_path_;
+    oms_opts.use_system_ca = false;
+    oms_opts.timeouts = long_dns;
+    oms_opts.custom_dns_resolver = resolver;
+    auto oms_client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+        "test_api_key",
+        "test_api_secret",
+        TradingConfig{MarketType::Spot, Environment::SpotTestnet},
+        std::move(oms_opts));
+
+    std::optional<RestErrorCode> rest_code;
+    std::optional<OmsErrorCode> oms_code;
+
+    std::thread t_rest([&] {
+        const auto res = rest_client->fetch_order_book_snapshot("BTCUSDT", 10);
+        if (res.has_error()) rest_code = res.error().code;
+    });
+    std::thread t_oms([&] {
+        const auto res = oms_client->get_account_balance("USDT");
+        if (res.has_error()) oms_code = res.error().code;
+    });
+
+    ASSERT_TRUE(wait_for_condition(
+        [&] { return dns_resolver_pending_queue_size_for_test(*resolver) == 2U; }));
+
+    // Client destruction invokes HttpCancellationRegistry::shutdown_and_drain(),
+    // which cancels queued DNS jobs, immediately drops pending queue size to 0 while
+    // the worker remains blocked, and drains promptly.
+    const auto start = std::chrono::steady_clock::now();
+    rest_client.reset();
+    oms_client.reset();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    t_rest.join();
+    t_oms.join();
+
+    EXPECT_LT(elapsed, 2000ms);
+    EXPECT_EQ(dns_resolver_pending_queue_size_for_test(*resolver), 0U);
+    ASSERT_TRUE(rest_code.has_value());
+    EXPECT_EQ(*rest_code, RestErrorCode::CancelledError);
+    ASSERT_TRUE(oms_code.has_value());
+    EXPECT_EQ(*oms_code, OmsErrorCode::CancelledError);
+
+    blocker_job->abandon();
+}
+
+TEST_F(HttpTimeoutCancellationFixture, TimeoutErrorTakesPrecedenceOverDnsOperationAborted) {
+    auto stopped_resolver = std::make_shared<DnsResolverService>(
+        /*worker_count=*/1,
+        /*max_queue_size=*/4,
+        [](const std::string&, const std::string&, std::vector<tcp::endpoint>&) {
+            return boost::system::error_code(boost::asio::error::host_not_found);
+        });
+    stopped_resolver->shutdown();
+
+    // 1. Direct execute_https_request()
+    {
+        auto ssl_ctx = QuantXCore::utils::make_client_tls_context(
+            QuantXCore::utils::TlsClientOptions{ca_path_, false});
+
+        HttpsRequest req;
+        req.connect_host = "stopped-timeout-precedence.invalid";
+        req.connect_port = "443";
+        req.tls_host = "testnet.binance.vision";
+        req.host_header = "testnet.binance.vision";
+        req.target = "/api/v3/depth?symbol=BTCUSDT&limit=5";
+        req.test_hooks.custom_dns_resolver = stopped_resolver;
+        req.test_hooks.force_timeout_before_dns_completion = true;
+
+        const auto res = QuantXCore::utils::execute_https_request(ssl_ctx, req);
+        const auto* err = std::get_if<HttpsError>(&res);
+        ASSERT_NE(err, nullptr);
+        EXPECT_EQ(err->code, HttpsErrorCode::TimeoutError);
+        EXPECT_EQ(err->phase, HttpRequestPhase::DnsResolve);
+    }
+
+    // 2. BinanceRestClient
+    {
+        quantxcore::data::detail::RestClientConnectionOverride opts;
+        opts.connect_host = "stopped-rest-timeout-precedence.invalid";
+        opts.connect_port = "443";
+        opts.ca_bundle_path = ca_path_;
+        opts.use_system_ca = false;
+        opts.custom_dns_resolver = stopped_resolver;
+        opts.force_timeout_before_dns_completion = true;
+
+        auto client = quantxcore::data::detail::make_binance_rest_client_for_test(
+            TradingConfig{MarketType::Spot, Environment::SpotTestnet}, std::move(opts));
+        const auto res = client->fetch_order_book_snapshot("BTCUSDT", 10);
+        ASSERT_TRUE(res.has_error());
+        EXPECT_EQ(res.error().code, RestErrorCode::TimeoutError);
+    }
+
+    // 3. BinanceOmsClient
+    {
+        quantxcore::execution::detail::OmsClientConnectionOverride opts;
+        opts.connect_host = "stopped-oms-timeout-precedence.invalid";
+        opts.connect_port = "443";
+        opts.ca_bundle_path = ca_path_;
+        opts.use_system_ca = false;
+        opts.custom_dns_resolver = stopped_resolver;
+        opts.force_timeout_before_dns_completion = true;
+
+        auto client = quantxcore::execution::detail::make_binance_oms_client_for_test(
+            "test_api_key",
+            "test_api_secret",
+            TradingConfig{MarketType::Spot, Environment::SpotTestnet},
+            std::move(opts));
+        const auto res = client->get_account_balance("USDT");
+        ASSERT_TRUE(res.has_error());
+        EXPECT_EQ(res.error().code, OmsErrorCode::TimeoutError);
+    }
+}
+
 } // namespace

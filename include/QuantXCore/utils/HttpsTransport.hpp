@@ -30,9 +30,10 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <functional>
+#include <iterator>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -166,11 +167,25 @@ namespace detail {
 
 } // namespace detail
 
+class DnsResolveJob;
+
+namespace detail {
+
+struct DnsQueueState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stopping{false};
+    std::list<std::shared_ptr<DnsResolveJob>> queue;
+};
+
+} // namespace detail
+
 /// Cancellable handle for a single DNS lookup submitted to `DnsResolverService`.
 ///
-/// Calling `abandon()` immediately detaches the caller's `io_context` and releases
+/// Calling `abandon()` immediately detaches the caller's `io_context`, releases
 /// its work guard so the caller's `io_context::run()` can exit promptly on timeout
-/// or cancellation without waiting for an in-flight OS `getaddrinfo()` call.
+/// or cancellation without waiting for an in-flight OS `getaddrinfo()` call, and
+/// eagerly unlinks a still-queued job from `DnsResolverService` in O(1) time.
 class DnsResolveJob {
 public:
     using CompletionFn =
@@ -194,13 +209,39 @@ public:
         return abandoned_;
     }
 
-    /// Thread-safe: detaches caller_ioc and releases its work guard immediately.
+    /// Thread-safe: detaches caller_ioc, releases its work guard outside locks, and
+    /// eagerly unlinks this job from the pending queue if it has not yet been dequeued.
     void abandon() noexcept {
-        std::lock_guard<std::mutex> lock(mu_);
-        abandoned_ = true;
-        caller_ioc_ = nullptr;
-        on_complete_ = nullptr;
-        work_guard_.reset();
+        CompletionFn cb;
+        std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> wg;
+        std::weak_ptr<detail::DnsQueueState> state_weak;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            abandoned_ = true;
+            caller_ioc_ = nullptr;
+            cb = std::move(on_complete_);
+            on_complete_ = nullptr;
+            if (work_guard_.has_value()) {
+                wg.emplace(std::move(*work_guard_));
+                work_guard_.reset();
+            }
+            state_weak = queue_state_;
+        }
+        wg.reset();
+        cb = nullptr;
+
+        if (auto state = state_weak.lock()) {
+            std::shared_ptr<DnsResolveJob> removed_job;
+            {
+                std::lock_guard<std::mutex> queue_lock(state->mu);
+                if (queued_) {
+                    removed_job = std::move(*queue_it_);
+                    state->queue.erase(queue_it_);
+                    queued_ = false;
+                    queue_it_ = {};
+                }
+            }
+        }
     }
 
     /// Invoked by a resolver worker thread upon completion.
@@ -238,6 +279,21 @@ public:
     }
 
 private:
+    friend class DnsResolverService;
+
+    void attach_to_queue_locked(
+        const std::shared_ptr<detail::DnsQueueState>& state,
+        std::list<std::shared_ptr<DnsResolveJob>>::iterator it) noexcept {
+        queue_state_ = state;
+        queue_it_ = it;
+        queued_ = true;
+    }
+
+    void detach_from_queue_locked() noexcept {
+        queued_ = false;
+        queue_it_ = {};
+    }
+
     std::string host_;
     std::string port_;
 
@@ -247,6 +303,12 @@ private:
     CompletionFn on_complete_;
     std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>
         work_guard_;
+
+    // Set once in `attach_to_queue_locked()` before publication; never mutated thereafter.
+    std::weak_ptr<detail::DnsQueueState> queue_state_;
+    // Protected exclusively by `state->mu`.
+    bool queued_{false};
+    std::list<std::shared_ptr<DnsResolveJob>>::iterator queue_it_{};
 };
 
 class DnsResolverService;
@@ -266,6 +328,9 @@ struct DnsResolverTestOptions {
 [[nodiscard]] inline std::unique_ptr<DnsResolverService> make_dns_resolver_service_for_test(
     DnsResolverTestOptions options);
 
+[[nodiscard]] inline std::size_t dns_resolver_pending_queue_size_for_test(
+    const DnsResolverService& service) noexcept;
+
 } // namespace detail
 
 /// Bounded fixed-size worker pool for asynchronous DNS resolution.
@@ -273,13 +338,22 @@ struct DnsResolverTestOptions {
 /// Guarantees:
 /// - Per-request DNS timeouts and cancellations return promptly via `DnsResolveJob::abandon()`
 ///   without blocking on per-request `io_context` teardown.
+/// - Calling `DnsResolveJob::abandon()` immediately unlinks a still-queued job from the pending
+///   queue in O(1) time so it no longer counts toward `max_queue_size_`.
 /// - Fixed worker count (`worker_count`) and bounded pending queue (`max_queue_size`);
 ///   no detached threads and no unbounded thread growth.
 /// - Workers are lazily started on first non-numeric lookup and cleanly joined on destruction.
 ///
 /// Lifetime and ownership contract:
 /// - Callers must ensure this `DnsResolverService` outlives all concurrent `submit()` and
-///   `shutdown()` calls (external ownership; no internal shared-state reference counting).
+///   `shutdown()` calls (`DnsResolverService` retains external ownership for concurrent
+///   `submit()` and `shutdown()` calls while only internal `detail::DnsQueueState` is shared
+///   via `std::shared_ptr`/`std::weak_ptr` for safe post-destruction `DnsResolveJob::abandon()`).
+/// - Concurrent `submit()` and `shutdown()` are supported while the service is kept alive
+///   externally, with deterministic linearization outcomes: `submit()` returns `nullptr` and
+///   posts `operation_aborted` if linearized after `stopping`, returns `nullptr` and posts
+///   `try_again` if linearized while full before `stopping`, or enqueues a job that subsequently
+///   completes with the resolve result, `operation_aborted`, or is abandoned.
 /// - External `shutdown()` calls serialize so no external caller returns before all worker
 ///   threads have been joined.
 /// - Calling `shutdown()` from one of this service's own worker threads (worker-initiated
@@ -323,21 +397,27 @@ public:
         std::string port,
         DnsResolveJob::CompletionFn on_complete) {
         std::shared_ptr<DnsResolveJob> job;
+        boost::system::error_code rejected_ec;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (stopping_ || queue_.size() >= max_queue_size_) {
-                const auto ec = stopping_ ? boost::asio::error::operation_aborted
-                                          : boost::asio::error::try_again;
-                boost::asio::post(
-                    caller_ioc, [cb = std::move(on_complete), ec]() mutable { cb(ec, {}); });
-                return nullptr;
+            std::lock_guard<std::mutex> lock(state_->mu);
+            if (state_->stopping || state_->queue.size() >= max_queue_size_) {
+                rejected_ec = state_->stopping ? boost::asio::error::operation_aborted
+                                               : boost::asio::error::try_again;
+            } else {
+                ensure_workers_started_locked();
+                job = std::make_shared<DnsResolveJob>(
+                    caller_ioc, std::move(host), std::move(port), std::move(on_complete));
+                state_->queue.push_back(job);
+                job->attach_to_queue_locked(state_, std::prev(state_->queue.end()));
             }
-            ensure_workers_started_locked();
-            job = std::make_shared<DnsResolveJob>(
-                caller_ioc, std::move(host), std::move(port), std::move(on_complete));
-            queue_.push_back(job);
         }
-        cv_.notify_one();
+        if (rejected_ec) {
+            boost::asio::post(
+                caller_ioc,
+                [cb = std::move(on_complete), ec = rejected_ec]() mutable { cb(ec, {}); });
+            return nullptr;
+        }
+        state_->cv.notify_one();
         return job;
     }
 
@@ -346,18 +426,23 @@ public:
     ///
     /// - External callers serialize on `join_mu_` and do not return until all worker threads
     ///   have been joined.
-    /// - If called from one of this service's own worker threads, only sets `stopping_ = true`
+    /// - If called from one of this service's own worker threads, only sets `state_->stopping = true`
     ///   and aborts queued jobs without joining; an external thread must still call `shutdown()`
     ///   (or destroy the service on an external thread) to join all workers.
     void shutdown() noexcept {
         if (current_worker_service() == this) {
-            std::deque<std::shared_ptr<DnsResolveJob>> aborted_jobs;
+            std::list<std::shared_ptr<DnsResolveJob>> aborted_jobs;
             {
-                std::lock_guard<std::mutex> lock(mu_);
-                stopping_ = true;
-                aborted_jobs.swap(queue_);
+                std::lock_guard<std::mutex> lock(state_->mu);
+                state_->stopping = true;
+                for (const auto& job : state_->queue) {
+                    if (job) {
+                        job->detach_from_queue_locked();
+                    }
+                }
+                aborted_jobs.swap(state_->queue);
             }
-            cv_.notify_all();
+            state_->cv.notify_all();
             for (const auto& job : aborted_jobs) {
                 if (job) {
                     job->complete(boost::asio::error::operation_aborted, {});
@@ -366,18 +451,23 @@ public:
             return;
         }
 
-        // Lock hierarchy: `join_mu_` before `mu_`. External callers serialize here
+        // Lock hierarchy: `join_mu_` before `state_->mu`. External callers serialize here
         // so no external caller returns before all workers have been joined.
         std::lock_guard<std::mutex> join_lock(join_mu_);
         std::vector<std::thread> to_join;
-        std::deque<std::shared_ptr<DnsResolveJob>> aborted_jobs;
+        std::list<std::shared_ptr<DnsResolveJob>> aborted_jobs;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            stopping_ = true;
-            aborted_jobs.swap(queue_);
+            std::lock_guard<std::mutex> lock(state_->mu);
+            state_->stopping = true;
+            for (const auto& job : state_->queue) {
+                if (job) {
+                    job->detach_from_queue_locked();
+                }
+            }
+            aborted_jobs.swap(state_->queue);
             to_join.swap(workers_);
         }
-        cv_.notify_all();
+        state_->cv.notify_all();
         for (const auto& job : aborted_jobs) {
             if (job) {
                 job->complete(boost::asio::error::operation_aborted, {});
@@ -407,6 +497,8 @@ private:
 
     friend std::unique_ptr<DnsResolverService> detail::make_dns_resolver_service_for_test(
         detail::DnsResolverTestOptions options);
+    friend std::size_t detail::dns_resolver_pending_queue_size_for_test(
+        const DnsResolverService& service) noexcept;
 
     static const DnsResolverService*& current_worker_service() noexcept {
         thread_local const DnsResolverService* active = nullptr;
@@ -465,13 +557,17 @@ private:
         while (true) {
             std::shared_ptr<DnsResolveJob> job;
             {
-                std::unique_lock<std::mutex> lock(mu_);
-                cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-                if (stopping_ && queue_.empty()) {
+                std::unique_lock<std::mutex> lock(state_->mu);
+                state_->cv.wait(
+                    lock, [this] { return state_->stopping || !state_->queue.empty(); });
+                if (state_->stopping && state_->queue.empty()) {
                     return;
                 }
-                job = std::move(queue_.front());
-                queue_.pop_front();
+                job = std::move(state_->queue.front());
+                if (job) {
+                    job->detach_from_queue_locked();
+                }
+                state_->queue.pop_front();
             }
 
             if (!job || job->is_abandoned()) {
@@ -497,13 +593,10 @@ private:
     std::chrono::steady_clock::duration worker_spawn_retry_cooldown_{
         kDefaultWorkerSpawnRetryCooldown};
 
-    // Lock hierarchy: `join_mu_` before `mu_`. Workers and `submit()` never acquire `join_mu_`.
+    // Lock hierarchy: `join_mu_` before `state_->mu`. Workers and `submit()` never acquire `join_mu_`.
     std::mutex join_mu_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    bool stopping_{false};
+    std::shared_ptr<detail::DnsQueueState> state_{std::make_shared<detail::DnsQueueState>()};
     std::optional<std::chrono::steady_clock::time_point> last_worker_spawn_failure_;
-    std::deque<std::shared_ptr<DnsResolveJob>> queue_;
     std::vector<std::thread> workers_;
 };
 
@@ -513,6 +606,12 @@ namespace detail {
     DnsResolverTestOptions options) {
     return std::unique_ptr<DnsResolverService>(
         new DnsResolverService(DnsResolverService::TestConstructorTag{}, std::move(options)));
+}
+
+[[nodiscard]] inline std::size_t dns_resolver_pending_queue_size_for_test(
+    const DnsResolverService& service) noexcept {
+    std::lock_guard<std::mutex> lock(service.state_->mu);
+    return service.state_->queue.size();
 }
 
 } // namespace detail
@@ -1079,7 +1178,8 @@ private:
             return;
         }
 
-        if (ec == boost::asio::error::operation_aborted) {
+        if (ec == boost::asio::error::operation_aborted ||
+            ec == boost::system::errc::operation_canceled) {
             finish_with_error(HttpsError{
                 HttpsErrorCode::CancelledError,
                 phase,
